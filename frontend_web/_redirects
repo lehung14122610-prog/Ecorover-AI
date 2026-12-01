@@ -1,0 +1,8 @@
+/cockpit    /cockpit.html   200
+/cockpit/   /cockpit.html   200
+/live       /live.html      200
+/live/      /live.html      200
+/features   /features.html  200
+/features/  /features.html  200
+/admin      /admin.html     200
+/admin/     /admin.html     200

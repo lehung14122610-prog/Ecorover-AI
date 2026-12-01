@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EcoRover AI — Theo Dõi Trực Tiếp (/live)</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="./config.js" defer></script>
+  <script src="./i18n.js" defer></script>
+  <script src="./auth.js" defer></script>
+  <script src="./layout.js" defer></script>
+  <script src="./vendor/qrcode.min.js" defer></script>
+  <script src="./live.js" defer></script>
+</head>
+<body class="page-live">
+  <div id="fileProtocolBanner" class="file-warn-banner" data-i18n="fileProtocolWarn" hidden></div>
+
+  <!-- Thanh Menu Liquid Glass -->
+  <div id="appNavbar"></div>
+
+  <main class="live-container">
+    <!-- Trạng thái kết nối Realtime & Phiên hiện tại -->
+    <section class="live-hero-bar">
+      <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+        <div id="rtdbConnPill" class="status-pill warn">
+          <span class="pulse-dot"></span>
+          <span id="rtdbConnText" data-i18n="liveConnInit">ĐANG KẾT NỐI REALTIME...</span>
+        </div>
+        <div class="live-session-line">
+          <span data-i18n="activeSessionPrefix">Phiên hiện tại:</span>
+          <strong id="liveSessionName" data-i18n="noActiveSession">
+            Đang chờ phiên thu gom đầu tiên...
+          </strong>
+        </div>
+      </div>
+
+      <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+        <button type="button" id="openQrBtn" class="btn btn-primary" data-i18n="btnShowQr">
+          📱 Mã QR
+        </button>
+        <button type="button" id="manualRefreshBtn" class="btn" data-i18n="btnRefreshLive">
+          ↻ Làm mới
+        </button>
+      </div>
+    </section>
+
+    <!-- 3 Thẻ Số Liệu Tác Động Môi Trường -->
+    <section class="metrics-grid" aria-label="Environmental Impact Metrics">
+      <article class="metric-card">
+        <div>
+          <div class="metric-title" data-i18n="metricItemsTitle">TỔNG RÁC TÁI CHẾ THU GOM</div>
+          <div id="liveTotalItems" class="metric-value">0</div>
+          <div class="metric-unit" data-i18n="metricItemsUnit">món vật thể</div>
+        </div>
+        <div class="metric-icon" aria-hidden="true">♻️</div>
+      </article>
+
+      <article class="metric-card">
+        <div>
+          <div class="metric-title" data-i18n="metricPlasticTitle">KHỐI LƯỢNG NHỰA TÁI CHẾ</div>
+          <div id="liveTotalPlastic" class="metric-value">0g</div>
+          <div class="metric-unit" data-i18n="metricPlasticUnit">gam nhựa ước tính</div>
+        </div>
+        <div class="metric-icon" aria-hidden="true">🧴</div>
+      </article>
+
+      <article class="metric-card">
+        <div>
+          <div class="metric-title" data-i18n="metricCo2Title">LƯỢNG KHÍ THẢI CO₂ TIẾT KIỆM</div>
+          <div id="liveTotalCo2" class="metric-value">0g</div>
+          <div class="metric-unit" data-i18n="metricCo2Unit">gam CO₂ quy đổi</div>
+        </div>
+        <div class="metric-icon" aria-hidden="true">🌿</div>
+      </article>
+    </section>
+
+    <!-- Ghi chú mô phỏng giáo dục bắt buộc -->
+    <div class="edu-note-box" data-i18n="eduSimNote">
+      ℹ️ Ghi chú mô phỏng giáo dục: Số liệu tác động môi trường được tính ước lượng theo mô hình chuẩn 1 chai nhựa PET = 18g nhựa tái chế = 27g CO₂ tiết kiệm nhằm phục vụ thuyết trình và giáo dục STEM.
+    </div>
+
+    <!-- Biểu đồ phân loại rác thu gom -->
+    <section class="chart-card">
+      <div class="panel-header">
+        <h2 class="panel-title" data-i18n="chartTitle">BIỂU ĐỒ PHÂN LOẠI RÁC THU GOM</h2>
+      </div>
+      <div id="classificationChart" class="chart-bars"></div>
+    </section>
+
+    <!-- Lưới 20 ảnh bằng chứng mới nhất -->
+    <section class="gallery-card">
+      <div class="panel-header">
+        <h2 class="panel-title" data-i18n="galleryTitle">LƯỚI 20 ẢNH BẰNG CHỨNG MỚI NHẤT</h2>
+        <span id="galleryCountBadge" class="status-pill">0 / 20</span>
+      </div>
+      <div id="evidenceGrid" class="evidence-grid"></div>
+    </section>
+  </main>
+
+  <!-- Hộp thoại Mã QR cho điện thoại -->
+  <div id="qrModal" class="modal-backdrop" hidden>
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="qrModalTitle">
+      <h3 id="qrModalTitle" style="color: var(--eco-mint); font-size: 16px;" data-i18n="qrModalTitle">
+        Quét Mã QR Xem Trực Tiếp Trên Điện Thoại
+      </h3>
+      <p style="font-size: 12.5px; color: var(--text-secondary);" data-i18n="qrModalDesc">
+        Ban giám khảo và khán giả quét mã QR dưới đây để theo dõi số liệu thu gom rác theo thời gian thực.
+      </p>
+      <div id="qrCodeFrame" class="qr-frame"></div>
+      <div id="qrUrlText" class="qr-url-box"></div>
+      <div style="display: flex; gap: 8px; justify-content: center;">
+        <button type="button" id="copyQrUrlBtn" class="btn btn-primary" data-i18n="btnCopyUrl">
+          Sao chép liên kết
+        </button>
+        <button type="button" id="closeQrModalBtn" class="btn" data-i18n="btnCloseModal">
+          Đóng
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Hộp thoại xem ảnh bằng chứng phóng to -->
+  <div id="photoModal" class="modal-backdrop" hidden>
+    <div class="modal-box" style="max-width: 480px;">
+      <img id="photoModalImg" alt="Evidence Zoom" style="width: 100%; border-radius: 10px; border: 1px solid var(--border-bright);" />
+      <div id="photoModalCaption" style="font-size: 12.5px; color: var(--text-secondary);"></div>
+      <button type="button" id="closePhotoModalBtn" class="btn" data-i18n="btnCloseModal">
+        Đóng
+      </button>
+    </div>
+  </div>
+
+  <!-- Chân trang Footer -->
+  <div id="appFooter"></div>
+</body>
+</html>

@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EcoRover AI — Buồng Lái Điều Khiển (/cockpit)</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="./config.js" defer></script>
+  <script src="./i18n.js" defer></script>
+  <script src="./auth.js" defer></script>
+  <script src="./layout.js" defer></script>
+  <script src="./cockpit.js" defer></script>
+</head>
+<body class="page-cockpit">
+  <div id="fileProtocolBanner" class="file-warn-banner" data-i18n="fileProtocolWarn" hidden></div>
+
+  <!-- Thanh Menu Liquid Glass -->
+  <div id="appNavbar"></div>
+
+  <!-- Thanh trạng thái nhanh Buồng Lái -->
+  <div class="cockpit-subbar">
+    <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+      <span class="tech-chip" data-i18n="schoolBadge">THCS Lương Thế Vinh • Đắk Lắk</span>
+      <span style="font-size: 12px; color: var(--text-muted);" data-i18n="brandSubtitle">
+        Xe Robot Tự Hành Thu Gom Rác Tái Chế • STEM 2026–2027
+      </span>
+    </div>
+    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+      <div id="aiBackendStatusPill" class="status-pill warn">
+        <span class="pulse-dot"></span>
+        <span id="aiBackendStatusText" data-i18n="aiWsOffline">AI :8000 Chưa bật</span>
+      </div>
+      <div id="apiStatusPill" class="status-pill warn">
+        <span class="pulse-dot"></span>
+        <span id="apiStatusText" data-i18n="apiChecking">Đang kiểm tra API...</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bố cục 3 cột Buồng Lái -->
+  <main class="cockpit-grid">
+    <!-- CỘT 1: LUỒNG THỊ GIÁC + HUD 35%-65% + CỔ CAMERA -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title" data-i18n="visionTitle">LUỒNG THỊ GIÁC &amp; HUD CĂN TÂM</h2>
+        <span id="hudModeBadge" class="status-pill" data-i18n="hudModeMock">MÔ PHỎNG HOẠT ẢNH</span>
+      </div>
+
+      <div class="source-bar">
+        <div class="source-tabs" role="tablist">
+          <button type="button" class="tab-btn active" data-source="mock" data-i18n="srcMock">
+            Mô phỏng (Canvas)
+          </button>
+          <button type="button" class="tab-btn" data-source="webcam" data-i18n="srcWebcam">
+            Webcam Laptop
+          </button>
+          <button type="button" class="tab-btn" data-source="esp32" data-i18n="srcEsp32">
+            ESP32-CAM
+          </button>
+          <button type="button" class="tab-btn" data-source="backend_ai" data-i18n="srcBackendAi">
+            🤖 Backend AI (:8000)
+          </button>
+        </div>
+
+        <div class="esp-bar">
+          <input
+            type="text"
+            id="espIpInput"
+            class="input-sm mono"
+            value="192.168.4.1"
+            data-i18n-placeholder="espIpPlaceholder"
+            placeholder="IP xe (vd: 192.168.4.1)"
+          />
+          <button type="button" id="connectEspBtn" class="btn" data-i18n="btnConnectEsp">
+            Kết nối
+          </button>
+        </div>
+      </div>
+
+      <!-- Khung hình 4:3 + HUD Vạch chuẩn 35% - 65% -->
+      <div class="viewport-wrap">
+        <canvas id="mockCanvas" width="640" height="480" class="viewport-media"></canvas>
+        <video id="webcamVideo" autoplay playsinline muted class="viewport-media" hidden></video>
+        <img id="espStreamImg" alt="ESP32-CAM Stream" class="viewport-media" crossorigin="anonymous" hidden />
+        <img id="aiStreamImg" alt="Backend AI Stream" class="viewport-media" crossorigin="anonymous" hidden />
+
+        <div class="hud-overlay">
+          <div class="hud-corridor"></div>
+          <div class="hud-pct-tag hud-pct-35">35%</div>
+          <div class="hud-pct-tag hud-pct-65">65%</div>
+          <div class="hud-zone-banner" data-i18n="hudZoneLabel">VÙNG KẸP CHUẨN 35%–65%</div>
+          <div class="hud-crosshair"></div>
+          <div class="hud-corner-tl">
+            <span data-i18n="hudCamLabel">GÓC CỔ CAM</span>:
+            <strong id="hudAngleVal">90°</strong>
+          </div>
+          <div class="hud-corner-tr">
+            <span data-i18n="hudDistLabel">SIÊU ÂM</span>:
+            <strong id="hudSonarVal">28 cm</strong>
+          </div>
+        </div>
+      </div>
+
+      <!-- Terminal theo dõi trực tiếp OpenVINO & Gemini ER-2 (chỉ hiện khi chọn tab Backend AI :8000) -->
+      <div id="aiVisionTerminalWrap" class="vision-term-wrap" hidden>
+        <div class="vision-term-head">
+          <div class="vision-term-title-group">
+            <span class="vision-term-dot"></span>
+            <span class="vision-term-title" data-i18n="visionTermTitle">TERMINAL OPENVINO &amp; ER-2 (HYBRID)</span>
+          </div>
+          <div class="vision-term-controls">
+            <span id="aiTermStatusBadge" class="vision-term-pill">HYBRID • 10s</span>
+            <button type="button" id="clearAiTermBtn" class="btn" style="padding: 2px 8px; font-size: 10.5px;" data-i18n="btnClearUart">
+              Xóa log
+            </button>
+          </div>
+        </div>
+        <div id="aiVisionTerminalBox" class="vision-term-body" aria-live="polite"></div>
+      </div>
+
+      <!-- Điều khiển Servo 3 (SG90 D11): C0/C1/C2 + Slider 10-170 -->
+      <div class="cam-neck-box">
+        <div class="cam-presets-row">
+          <button type="button" class="btn" data-cam-preset="C0" data-angle="20" data-i18n="camLeft">
+            [1] Trái 20° (C0)
+          </button>
+          <button type="button" class="btn btn-primary" data-cam-preset="C1" data-angle="90" data-i18n="camCenter">
+            [2] Giữa 90° (C1)
+          </button>
+          <button type="button" class="btn" data-cam-preset="C2" data-angle="160" data-i18n="camRight">
+            [3] Phải 160° (C2)
+          </button>
+        </div>
+        <div class="cam-slider-row">
+          <label for="camAngleSlider" data-i18n="camSliderLabel">Góc tự do P(10–170°):</label>
+          <input type="range" id="camAngleSlider" min="10" max="170" step="1" value="90" />
+          <span id="camAngleText" class="angle-readout">P90°</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- CỘT 2: BÀN ĐIỀU KHIỂN LÁI, TAY KẸP & NHẬT KÝ UART -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title" data-i18n="driveTitle">ĐIỀU KHIỂN CHUYỂN ĐỘNG &amp; TAY KẸP</h2>
+        <span id="driveStateBadge" class="drive-state-badge stopped" data-i18n="stateIdle">
+          ĐANG DỪNG (S)
+        </span>
+      </div>
+
+      <div style="font-size: 11.5px; color: var(--text-muted);" data-i18n="driveHint">
+        Dùng bàn phím W/A/S/D, Space, G/E, Q, 1/2/3 hoặc bấm nút
+      </div>
+
+      <!-- Cụm phím lái W / A / Space / D / S -->
+      <div class="dpad-grid">
+        <div></div>
+        <button type="button" class="key-btn" data-cmd="F" data-key="KeyW">
+          <span class="kbd-cap">W</span>
+          <span class="key-label" data-i18n="btnForward">TIẾN (F)</span>
+        </button>
+        <div></div>
+
+        <button type="button" class="key-btn" data-cmd="L" data-key="KeyA">
+          <span class="kbd-cap">A</span>
+          <span class="key-label" data-i18n="btnLeft">TRÁI (L)</span>
+        </button>
+        <button type="button" class="key-btn btn-estop" data-cmd="S" data-key="Space">
+          <span class="kbd-cap">SPACE</span>
+          <span class="key-label" data-i18n="btnStop">PHANH KHẨN (S)</span>
+        </button>
+        <button type="button" class="key-btn" data-cmd="R" data-key="KeyD">
+          <span class="kbd-cap">D</span>
+          <span class="key-label" data-i18n="btnRight">PHẢI (R)</span>
+        </button>
+
+        <div></div>
+        <button type="button" class="key-btn" data-cmd="B" data-key="KeyS">
+          <span class="kbd-cap">S</span>
+          <span class="key-label" data-i18n="btnBackward">LÙI (B)</span>
+        </button>
+        <div></div>
+      </div>
+
+      <!-- Cụm tay kẹp MG90S: G (Kẹp), E -> D (Thả), Q (Cảm biến) -->
+      <div class="claw-row">
+        <button type="button" class="key-btn" data-cmd="G" data-key="KeyG" style="min-height: 46px;">
+          <span class="kbd-cap">G</span>
+          <span class="key-label" data-i18n="btnGrip">KẸP RÁC (G)</span>
+        </button>
+        <button type="button" class="key-btn" data-cmd="D" data-key="KeyE" style="min-height: 46px;">
+          <span class="kbd-cap">E</span>
+          <span class="key-label" data-i18n="btnDrop">THẢ RÁC (D)</span>
+        </button>
+        <button type="button" class="key-btn" data-cmd="Q" data-key="KeyQ" style="min-height: 46px; padding: 0 10px;">
+          <span class="kbd-cap">Q</span>
+          <span class="key-label" data-i18n="btnSensor">ĐỌC CẢM BIẾN (Q)</span>
+        </button>
+      </div>
+
+      <!-- Bộ não tự hành Gemini Robotics-ER 2 & Chu trình 5 Pha (Chặng 2) -->
+      <div class="ai-brain-box">
+        <div class="ai-brain-head">
+          <span class="ai-brain-title" data-i18n="aiPanelTitle">BỘ NÃO TỰ HÀNH HYBRID (YOLO + GEMINI ER2)</span>
+          <div style="display: flex; align-items: center; gap: 5px; flex-wrap: wrap;">
+            <select id="aiEngineSelect" class="select-sm ai-engine-select" aria-label="AI Engine">
+              <option value="HYBRID" selected data-i18n="optEngineHybrid">⚡ Hybrid (Song song)</option>
+              <option value="OFFLINE_YOLO">OFFLINE_YOLO</option>
+              <option value="ER2_SNAPSHOT">ER2_SNAPSHOT</option>
+              <option value="ER2_LIVE">ER2_LIVE</option>
+            </select>
+            <button type="button" id="toggleAmbientBtn" class="ai-quota-pill" data-i18n="btnAmbientBoxes">
+              👁 Khung mờ YOLO
+            </button>
+            <span id="aiQuotaBadge" class="ai-quota-pill">0/40</span>
+          </div>
+        </div>
+
+        <!-- Trạng thái 2 luồng chạy song song: Offline YOLO + Online ER-2 -->
+        <div class="ai-dual-stream-row">
+          <span id="yoloStreamPill" class="stream-badge stream-yolo" data-i18n="yoloStreamInit">
+            YOLO: Đang kiểm tra...
+          </span>
+          <span id="er2StreamPill" class="stream-badge stream-er2">
+            ER-2: Sẵn sàng (0/40)
+          </span>
+        </div>
+
+        <!-- Thanh 5 pha FSM -->
+        <div id="fsmStepper" class="fsm-stepper">
+          <div class="fsm-step" data-phase="PAN_SCAN_TRASH" data-i18n="fsmP1">1. Quét rác</div>
+          <div class="fsm-step" data-phase="ALIGN_BODY_TO_CAM" data-i18n="fsmP2">2. Xoay thân</div>
+          <div class="fsm-step" data-phase="APPROACH_AND_GRAB" data-i18n="fsmP3">3. Bám &amp; Kẹp</div>
+          <div class="fsm-step" data-phase="PAN_FIND_ZONE" data-i18n="fsmP4">4. Tìm ArUco</div>
+          <div class="fsm-step" data-phase="RETURN_AND_DROP" data-i18n="fsmP5">5. Về &amp; Thả</div>
+        </div>
+
+        <!-- Ô nhập lệnh tự nhiên cho AI -->
+        <div class="input-row">
+          <input
+            type="text"
+            id="aiPromptInput"
+            class="input-sm"
+            data-i18n-placeholder="aiPromptPlaceholder"
+            placeholder="Lệnh tự nhiên cho AI (vd: Ưu tiên nhặt chai nhựa PET)..."
+          />
+          <button type="button" id="sendAiPromptBtn" class="btn" data-i18n="btnSendPrompt">
+            Gửi lệnh
+          </button>
+        </div>
+
+        <!-- Nút Soi thử 1 khung hình, Live Session & Bật/Tắt Tự hành 5 pha -->
+        <div class="ai-actions-row-3">
+          <button type="button" id="testSingleFrameBtn" class="btn btn-glass" data-i18n="btnTestAiFrame">
+            🔍 Soi thử 1 khung hình
+          </button>
+          <button type="button" id="toggleLiveSessionBtn" class="btn btn-violet" data-i18n="btnLiveSessionOn">
+            ⚡ Mở Live Session
+          </button>
+          <button type="button" id="toggleAutoHuntBtn" class="btn btn-primary ai-btn-autohunt" data-i18n="btnAutoHuntOn">
+            🤖 Bật Tự Hành 5 Pha
+          </button>
+        </div>
+
+        <div class="ai-live-status-row">
+          <span id="liveSessionStatusPill" class="ai-live-pill" data-i18n="liveSessionIdle">LIVE: CHƯA MỞ</span>
+          <span id="liveSessionStatsText" class="ai-live-stats">0 frames • 0 tools</span>
+        </div>
+
+        <div id="aiDetectionReadout" class="ai-readout-box" data-i18n="aiReadoutIdle">
+          Chưa chạy AI — Bật start_ai.bat rồi bấm "Soi thử 1 khung hình" hoặc Tự hành.
+        </div>
+      </div>
+
+      <!-- Nhật ký UART -->
+      <div class="uart-wrap">
+        <div class="uart-head">
+          <span data-i18n="uartTitle">NHẬT KÝ LỆNH UART (9600 bps)</span>
+          <button type="button" id="clearUartBtn" class="btn" style="padding: 2px 8px; font-size: 11px;" data-i18n="btnClearUart">
+            Xóa log
+          </button>
+        </div>
+        <div id="uartLogBox" class="uart-log" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <!-- CỘT 3: CLOUDFLARE WORKER + FIREBASE RTDB -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title" data-i18n="cloudTitle">ĐỒNG BỘ ĐÁM MÂY &amp; BẰNG CHỨNG</h2>
+      </div>
+
+      <!-- Trạng thái xác thực tự động bằng Google (khi user có quyền Operator/Admin) -->
+      <div id="cockpitGoogleAuthBanner" class="cockpit-auth-banner" hidden>
+        <span>✓ <strong id="cockpitAuthRoleText">Google Auth Ready</strong></span>
+        <span style="font-family: var(--font-mono); font-size: 10.5px;">JWT AUTO</span>
+      </div>
+
+      <!-- Ô nhập x-ecorover-secret (Dự phòng / Khóa thủ công) -->
+      <div class="field-group">
+        <label for="secretInput" class="field-label" data-i18n="secretLabel">
+          Mã bí mật ghi dữ liệu (x-ecorover-secret)
+        </label>
+        <div class="input-row">
+          <input
+            type="password"
+            id="secretInput"
+            class="input-sm mono"
+            autocomplete="off"
+            data-i18n-placeholder="secretPlaceholder"
+            placeholder="Nhập chuỗi 32 hex từ .dev.vars..."
+          />
+          <button type="button" id="toggleSecretBtn" class="btn" data-i18n="btnToggleSecret">
+            Hiện/Ẩn
+          </button>
+        </div>
+      </div>
+
+      <!-- Tạo phiên nhiệm vụ -->
+      <div class="field-group">
+        <label for="sessionTitleInput" class="field-label" data-i18n="sessionLabel">
+          Tên phiên nhiệm vụ
+        </label>
+        <div class="input-row">
+          <input
+            type="text"
+            id="sessionTitleInput"
+            class="input-sm"
+            data-i18n-placeholder="sessionPlaceholder"
+            placeholder="VD: Vòng chung kết STEM #1"
+          />
+          <button type="button" id="newSessionBtn" class="btn btn-primary" data-i18n="btnNewSession">
+            + Tạo phiên mới
+          </button>
+        </div>
+      </div>
+
+      <div id="activeSessionBadge" class="session-active-tag" data-i18n="activeSessionNone">
+        Chưa tạo phiên (tự tạo khi lưu)
+      </div>
+
+      <!-- Thống kê phiên hiện tại -->
+      <div class="session-stats-row">
+        <div class="mini-stat">
+          <div id="statItemsVal" class="mini-stat-val">0</div>
+          <div class="mini-stat-lbl" data-i18n="statItems">Món rác</div>
+        </div>
+        <div class="mini-stat">
+          <div id="statPlasticVal" class="mini-stat-val">0</div>
+          <div class="mini-stat-lbl" data-i18n="statPlastic">Nhựa (g)</div>
+        </div>
+        <div class="mini-stat">
+          <div id="statCo2Val" class="mini-stat-val">0</div>
+          <div class="mini-stat-lbl" data-i18n="statCo2">CO₂ giảm (g)</div>
+        </div>
+      </div>
+
+      <!-- Phân loại & Chụp ảnh 320x240 JPEG Base64 -->
+      <div class="field-group">
+        <label for="wasteTypeSelect" class="field-label" data-i18n="wasteTypeLabel">
+          Phân loại vật thể thu gom
+        </label>
+        <select id="wasteTypeSelect" class="select-sm">
+          <option value="plastic_bottle" data-i18n="optPlasticBottle">
+            Chai nhựa PET (+18g nhựa / +27g CO₂)
+          </option>
+          <option value="plastic_cup" data-i18n="optPlasticCup">
+            Ly / Hộp nhựa (+18g nhựa / +27g CO₂)
+          </option>
+          <option value="aluminum_can" data-i18n="optAluminumCan">
+            Lon nhôm tái chế (+15g nhôm / +27g CO₂)
+          </option>
+          <option value="paper" data-i18n="optPaper">
+            Giấy / Bìa carton (+5g giấy / +7.5g CO₂)
+          </option>
+          <option value="other" data-i18n="optOther">
+            Rác tái chế khác (+18g nhựa / +27g CO₂)
+          </option>
+        </select>
+      </div>
+
+      <button type="button" id="captureLogBtn" class="btn btn-primary" style="padding: 10px 14px; font-size: 13px;" data-i18n="btnCaptureLog">
+        📸 Chụp 320×240 &amp; Gửi Lên Cloud
+      </button>
+
+      <!-- Hộp xem trước ảnh nén 320x240 -->
+      <div id="capturePreviewBox" class="capture-preview-box">
+        <span style="font-size: 11.5px; color: var(--text-muted); text-align: center;" data-i18n="previewEmpty">
+          Chưa có ảnh chụp — Bấm nút trên để nén JPEG 320×240 (&lt;150KB)
+        </span>
+      </div>
+
+      <div id="cloudToast" class="toast-bar">EcoRover Cloud Ready</div>
+
+      <button type="button" id="resetDemoBtn" class="btn btn-danger-outline" data-i18n="btnResetDemo">
+        🗑️ Xóa dữ liệu mẫu (Reset Demo)
+      </button>
+    </section>
+  </main>
+
+  <!-- Chân trang Footer -->
+  <div id="appFooter"></div>
+</body>
+</html>

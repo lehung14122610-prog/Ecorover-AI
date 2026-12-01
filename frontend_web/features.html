@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EcoRover AI — Tính Năng &amp; Kiến Trúc Công Nghệ (/features)</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="./config.js" defer></script>
+  <script src="./i18n.js" defer></script>
+  <script src="./auth.js" defer></script>
+  <script src="./layout.js" defer></script>
+</head>
+<body class="page-features">
+  <div id="fileProtocolBanner" class="file-warn-banner" data-i18n="fileProtocolWarn" hidden></div>
+
+  <!-- Thanh Menu Liquid Glass -->
+  <div id="appNavbar"></div>
+
+  <main class="home-main" style="padding-top: 20px; gap: 44px;">
+    <!-- HEADER TRANG TÍNH NĂNG -->
+    <section class="features-page-hero reveal-in">
+      <div class="hero-badge" style="margin-bottom: 14px;">
+        <span class="pulse-dot"></span>
+        <span data-i18n="featuresHeroBadge">Hồ Sơ Kỹ Thuật &amp; Tính Năng • EcoRover AI</span>
+      </div>
+      <h1 class="hero-title" style="font-size: clamp(30px, 4vw, 46px); margin-bottom: 14px;">
+        <span data-i18n="featuresPageTitle1">Chi Tiết Công Nghệ</span>
+        <span class="gradient-text" data-i18n="featuresPageTitle2">Phần Cứng, AI &amp; Đám Mây</span>
+      </h1>
+      <p class="hero-desc" style="margin: 0 auto 24px; max-width: 680px;" data-i18n="featuresPageSub">
+        Khám phá đầy đủ cấu trúc 2 tầng vi điều khiển, bộ não AI thị giác 3 tầng dự phòng, giao thức UART 9600 bps và hạ tầng Edge Cloud 0 đồng của xe robot EcoRover AI.
+      </p>
+      <div style="display: flex; justify-content: center; gap: 12px; flex-wrap: wrap;">
+        <a href="/cockpit" class="btn btn-primary btn-lg btn-cta-glow">
+          <span class="btn-ico-pop">🎮</span>
+          <span data-i18n="homeCtaCockpit">Mở Buồng Lái Điều Khiển</span>
+          <span class="btn-arrow">→</span>
+        </a>
+        <a href="/live" class="btn btn-glass btn-lg">
+          <span class="btn-ico-pop">📡</span>
+          <span data-i18n="homeCtaLive">Xem Dữ Liệu Trực Tiếp</span>
+        </a>
+      </div>
+    </section>
+
+    <!-- 4 TRỤ CỘT TÍNH NĂNG -->
+    <section>
+      <div class="bento-grid">
+        <article class="glass-feature-card scroll-reveal" style="--reveal-delay: 0ms;">
+          <div class="feature-icon-box">🧠</div>
+          <h3 data-i18n="feat1Title">AI Thị Giác 3 Tầng Dự Phòng</h3>
+          <p data-i18n="feat1Desc">
+            Chế độ chính Gemini Robotics-ER 2 Live API, dự phòng Vertex AI khi mạng chập chờn và YOLOv8s Fine Tuned + ArUco ID:0 chạy cục bộ khi mất mạng.
+          </p>
+        </article>
+
+        <article class="glass-feature-card scroll-reveal" style="--reveal-delay: 100ms;">
+          <div class="feature-icon-box">⚙️</div>
+          <h3 data-i18n="feat2Title">Phần Cứng Chuẩn Công Nghiệp Mini</h3>
+          <p data-i18n="feat2Desc">
+            Arduino Nano V3 + L298N 4 động cơ, 3 Servo MG90S/SG90 nguồn Buck 5V-3A độc lập, cảm biến siêu âm HC-SR04 và Watchdog tự dừng 500ms.
+          </p>
+        </article>
+
+        <article class="glass-feature-card scroll-reveal" style="--reveal-delay: 200ms;">
+          <div class="feature-icon-box">⚡</div>
+          <h3 data-i18n="feat3Title">Edge Cloud 0đ — Độ Trễ Tức Thì</h3>
+          <p data-i18n="feat3Desc">
+            Cloudflare Workers xác thực OAuth2 RS256 bằng Web Crypto API, nén ảnh bằng chứng 320×240 (&lt;150KB) đồng bộ realtime tới mọi điện thoại.
+          </p>
+        </article>
+
+        <article class="glass-feature-card scroll-reveal" style="--reveal-delay: 300ms;">
+          <div class="feature-icon-box">🌿</div>
+          <h3 data-i18n="feat4Title">Đo Lường Tác Động Môi Trường &amp; Mã QR</h3>
+          <p data-i18n="feat4Desc">
+            Tự động quy đổi từng món rác thu gom sang gam nhựa tái chế và lượng CO₂ tiết kiệm (1 chai PET = 18g nhựa = 27g CO₂), kèm mã QR trực tiếp cho khán giả.
+          </p>
+        </article>
+      </div>
+    </section>
+
+    <!-- BẢNG THÔNG SỐ PHẦN CỨNG & GIAO THỨC UART -->
+    <section class="scroll-reveal">
+      <div class="section-head">
+        <span class="section-eyebrow" data-i18n="hwSpecEyebrow">THÔNG SỐ PHẦN CỨNG CHUẨN</span>
+        <h2 class="section-title" data-i18n="hwSpecTitle">Sơ Đồ Chân &amp; Tập Lệnh UART 9600 bps</h2>
+      </div>
+
+      <div class="spec-grid">
+        <div class="glass-feature-card">
+          <h3 style="color: var(--eco-mint);" data-i18n="hwLayer1Title">Tầng 1: Arduino Nano V3.0 (ATmega328P)</h3>
+          <ul class="spec-list">
+            <li><strong>L298N 4WD</strong> — Chân D4–D7 / D5–D8 điều khiển 4 động cơ DC giảm tốc.</li>
+            <li><strong>D9 — Servo 1 (MG90S)</strong> — Nâng/Hạ tay đòn (<code>REST=60</code>, <code>DOWN=10</code>, <code>CARRY=45</code>).</li>
+            <li><strong>D10 — Servo 2 (MG90S)</strong> — Đóng/Mở ngàm kẹp (<code>OPEN=15</code>, <code>CLOSE=85</code>).</li>
+            <li><strong>D11 — Servo 3 (SG90)</strong> — Xoay cổ Camera (<code>LEFT=20</code>, <code>CENTER=90</code>, <code>RIGHT=160</code>).</li>
+            <li><strong>A0 / A1 — HC-SR04</strong> — Cảm biến siêu âm đo khoảng cách vật cản.</li>
+            <li><strong>An toàn bắt buộc</strong> — Watchdog Timer <code>500ms</code> tự dừng khi mất tín hiệu + phanh khẩn <code>Space</code>.</li>
+          </ul>
+        </div>
+
+        <div class="glass-feature-card">
+          <h3 style="color: #7dd3fc;" data-i18n="hwLayer2Title">Tầng 2: ESP32-CAM &amp; Giao Thức Lệnh</h3>
+          <ul class="spec-list">
+            <li><strong>Camera OV2640</strong> — Phát luồng MJPEG tại <code>http://&lt;IP_XE&gt;:81/stream</code>.</li>
+            <li><strong>HTTP → UART Bridge</strong> — Nhận lệnh tại <code>/cmd?c=&lt;LENH&gt;</code>, truyền UART <code>9600 bps</code> qua cầu phân áp 1k/2k tới D2/D3.</li>
+            <li><strong>Di chuyển</strong> — <code>F</code> (Tiến), <code>B</code> (Lùi), <code>L</code> (Trái), <code>R</code> (Phải), <code>S</code> (Phanh khẩn).</li>
+            <li><strong>Tay kẹp &amp; Cảm biến</strong> — <code>G</code> (Kẹp rác), <code>D</code> (Thả rác), <code>Q</code> (Đọc siêu âm).</li>
+            <li><strong>Xoay cổ Camera</strong> — <code>C0</code> (20°), <code>C1</code> (90°), <code>C2</code> (160°), <code>P&lt;10..170&gt;</code>.</li>
+            <li><strong>Nguồn Servo độc lập</strong> — Buck 5V–3A + tụ lọc <code>470uF</code> chung GND chống sụt áp.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3 CHẾ ĐỘ VẬN HÀNH -->
+    <section>
+      <div class="section-head scroll-reveal">
+        <h2 class="section-title" data-i18n="homeArchTitle">3 Chế Độ Vận Hành Thông Minh</h2>
+      </div>
+      <div class="arch-grid">
+        <article class="arch-card tier-1 scroll-reveal" style="--reveal-delay: 0ms;">
+          <span class="arch-badge" data-i18n="arch1Badge">CHẾ ĐỘ CHÍNH</span>
+          <h3 style="font-size: 16px;" data-i18n="arch1Title">Gemini Robotics-ER 2 Live</h3>
+          <p style="font-size: 13px; color: var(--text-secondary);" data-i18n="arch1Desc">
+            Truyền luồng video/giọng nói thời gian thực và gọi hàm Function Calling (BLOCKING) điều khiển tay kẹp chuẩn xác.
+          </p>
+        </article>
+
+        <article class="arch-card tier-2 scroll-reveal" style="--reveal-delay: 120ms;">
+          <span class="arch-badge" data-i18n="arch2Badge">DỰ PHÒNG 1</span>
+          <h3 style="font-size: 16px;" data-i18n="arch2Title">Vertex AI GenerateContent</h3>
+          <p style="font-size: 13px; color: var(--text-secondary);" data-i18n="arch2Desc">
+            Khi Wi-Fi hội trường chập chờn, tự động chuyển sang phân tích ảnh tĩnh độ trễ ổn định với thinking_level MEDIUM.
+          </p>
+        </article>
+
+        <article class="arch-card tier-3 scroll-reveal" style="--reveal-delay: 240ms;">
+          <span class="arch-badge" data-i18n="arch3Badge">DỰ PHÒNG 2 (OFFLINE)</span>
+          <h3 style="font-size: 16px;" data-i18n="arch3Title">YOLO26s Fine Tuned + OpenCV ArUco</h3>
+          <p style="font-size: 13px; color: var(--text-secondary);" data-i18n="arch3Desc">
+            Chạy 100% cục bộ trên GPU RTX 3050, tự nhận diện chai nhựa PET và định vị trạm thùng rác bằng mã ArUco ID:0.
+          </p>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <!-- Chân trang Footer -->
+  <div id="appFooter"></div>
+</body>
+</html>

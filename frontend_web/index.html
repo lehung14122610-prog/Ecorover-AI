@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EcoRover AI — Xe Robot Tự Hành Thu Gom Rác Tái Chế</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="./config.js" defer></script>
+  <script src="./i18n.js" defer></script>
+  <script src="./auth.js" defer></script>
+  <script src="./layout.js" defer></script>
+  <script src="./home.js" defer></script>
+</head>
+<body class="page-home">
+  <div id="fileProtocolBanner" class="file-warn-banner" data-i18n="fileProtocolWarn" hidden></div>
+
+  <!-- Thanh Menu Liquid Glass cố định -->
+  <div id="appNavbar"></div>
+
+  <main class="home-main">
+    <!-- MÀN HÌNH ĐẦU TIÊN (ABOVE THE FOLD — CHỈ HIỂN THỊ HERO + TELEMETRY KHI MỚI MỞ) -->
+    <section class="hero-stage">
+      <div class="hero-aurora hero-aurora-1" aria-hidden="true"></div>
+      <div class="hero-aurora hero-aurora-2" aria-hidden="true"></div>
+
+      <div class="hero-section">
+        <div class="hero-left">
+          <div class="hero-badge hero-anim" style="--anim-delay: 0.05s;">
+            <span class="pulse-dot"></span>
+            <span data-i18n="homeHeroBadge">Ngày Hội STEM 2026–2027 • THCS Lương Thế Vinh, Đắk Lắk</span>
+          </div>
+
+          <h1 class="hero-title hero-anim" style="--anim-delay: 0.14s;">
+            <span data-i18n="homeHeroTitle1">Xe Robot Tự Hành</span>
+            <span class="gradient-text" data-i18n="homeHeroTitle2">Thu Gom Rác Tái Chế Thông Minh</span>
+          </h1>
+
+          <p class="hero-desc hero-anim" style="--anim-delay: 0.24s;" data-i18n="homeHeroDesc">
+            Kết hợp AI thị giác Gemini Robotics-ER 2, thị giác thời gian thực ESP32-CAM, điều khiển phần cứng Arduino Nano và nền tảng Edge Cloud (Cloudflare Workers + Firebase RTDB).
+          </p>
+
+          <div class="hero-actions hero-anim" style="--anim-delay: 0.34s;">
+            <a href="/cockpit" class="btn btn-primary btn-lg btn-cta-glow">
+              <span class="btn-ico-pop">🎮</span>
+              <span data-i18n="homeCtaCockpit">Mở Buồng Lái Điều Khiển</span>
+              <span class="btn-arrow">→</span>
+            </a>
+            <a href="/live" class="btn btn-glass btn-lg">
+              <span class="btn-ico-pop">📡</span>
+              <span data-i18n="homeCtaLive">Xem Dữ Liệu Trực Tiếp</span>
+            </a>
+            <a href="/admin" id="homeAdminCta" class="btn btn-violet btn-lg" hidden>
+              <span class="btn-ico-pop">⚙️</span>
+              <span data-i18n="homeCtaAdmin">Vào Trang Quản Trị</span>
+            </a>
+          </div>
+
+          <div class="hero-quick-badges hero-anim" style="--anim-delay: 0.44s;">
+            <span class="tech-chip">🤖 Gemini Robotics-ER 2</span>
+            <span class="tech-chip">🎯 YOLO26s Fine Tuned</span>
+            <span class="tech-chip">📷 ESP32-CAM OV2640</span>
+            <span class="tech-chip">⚡ Arduino Nano + L298N</span>
+            <span class="tech-chip">☁️ Cloudflare Workers + RTDB</span>
+          </div>
+        </div>
+
+        <!-- Thẻ Kính Telemetry Trực Tiếp -->
+        <aside class="hero-glass-card hero-anim hero-float" style="--anim-delay: 0.26s;">
+          <div class="hero-card-top">
+            <div>
+              <div style="font-size: 11.5px; font-weight: 800; letter-spacing: 0.9px; color: var(--eco-cyan);" data-i18n="homeLivePreviewTitle">
+                TÍN HIỆU THỜI GIAN THỰC
+              </div>
+              <div style="font-size: 12px; color: var(--text-muted);" data-i18n="homeLivePreviewSub">
+                Đồng bộ trực tiếp từ Firebase Realtime Database
+              </div>
+            </div>
+            <div id="homeApiPill" class="status-pill warn">
+              <span class="pulse-dot"></span>
+              <span id="homeApiText" data-i18n="apiChecking">Đang kiểm tra API...</span>
+            </div>
+          </div>
+
+          <div class="hero-kpi-grid">
+            <div class="hero-kpi">
+              <div id="homeTotalItems" class="hero-kpi-val">0</div>
+              <div class="hero-kpi-lbl" data-i18n="homeStatItems">Rác đã thu gom</div>
+            </div>
+            <div class="hero-kpi">
+              <div id="homeTotalPlastic" class="hero-kpi-val">0g</div>
+              <div class="hero-kpi-lbl" data-i18n="homeStatPlastic">Nhựa tái chế</div>
+            </div>
+            <div class="hero-kpi">
+              <div id="homeTotalCo2" class="hero-kpi-val">0g</div>
+              <div class="hero-kpi-lbl" data-i18n="homeStatCo2">CO₂ đã giảm</div>
+            </div>
+            <div class="hero-kpi">
+              <div id="homeTotalSessions" class="hero-kpi-val">0</div>
+              <div class="hero-kpi-lbl" data-i18n="homeStatSessions">Phiên nhiệm vụ</div>
+            </div>
+          </div>
+
+          <div class="hero-hud-mini">
+            <img src="./favicon.svg" alt="EcoRover AI Emblem" />
+            <div style="min-width: 0; flex: 1;">
+              <div style="font-size: 12.5px; font-weight: 700; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+                <span data-i18n="activeSessionPrefix">Phiên hiện tại:</span>
+                <span id="homeActiveSession" style="color: var(--eco-mint); font-family: var(--font-mono);" data-i18n="noActiveSession">
+                  Đang chờ phiên thu gom đầu tiên...
+                </span>
+              </div>
+              <div style="font-size: 11.5px; color: var(--text-muted); margin-top: 3px;">
+                1 PET Bottle = 18g Plastic = 27g CO₂ • Watchdog 500ms
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <!-- Dấu nhắc cuộn xuống mượt mà -->
+      <a href="#features" class="scroll-cue hero-anim" style="--anim-delay: 0.65s;">
+        <span data-i18n="scrollExplore">Cuộn xuống để khám phá công nghệ</span>
+        <span class="scroll-cue-mouse"><span class="scroll-cue-wheel"></span></span>
+      </a>
+    </section>
+
+    <!-- KÉO XUỐNG MỚI HIỆN: CÔNG NGHỆ CỐT LÕI (SCROLL-REVEAL ANIMATION) -->
+    <section id="features" class="home-below-fold">
+      <div class="section-head scroll-reveal">
+        <span class="section-eyebrow" data-i18n="homeFeaturesEyebrow">CÔNG NGHỆ CỐT LÕI</span>
+        <h2 class="section-title" data-i18n="homeFeaturesTitle">Kiến Trúc Robot &amp; Đám Mây Toàn Diện</h2>
+        <p class="section-sub" data-i18n="homeFeaturesSub">
+          Thiết kế tối ưu cho vòng thuyết trình STEM: độ trễ cực thấp, an toàn phần cứng tuyệt đối và đo lường tác động môi trường minh bạch.
+        </p>
+      </div>
+
+      <div class="bento-grid">
+        <article class="glass-feature-card scroll-reveal" style="--reveal-delay: 0ms;">
+          <div class="feature-icon-box">🧠</div>
+          <h3 data-i18n="feat1Title">AI Thị Giác 3 Tầng Dự Phòng</h3>
+          <p data-i18n="feat1Desc">
+            Chế độ chính Gemini Robotics-ER 2 Live API, dự phòng Vertex AI khi mạng chập chờn và YOLOv8s Fine Tuned + ArUco ID:0 chạy cục bộ khi mất mạng.
+          </p>
+        </article>
+
+        <article class="glass-feature-card scroll-reveal" style="--reveal-delay: 110ms;">
+          <div class="feature-icon-box">⚙️</div>
+          <h3 data-i18n="feat2Title">Phần Cứng Chuẩn Công Nghiệp Mini</h3>
+          <p data-i18n="feat2Desc">
+            Arduino Nano V3 + L298N 4 động cơ, 3 Servo MG90S/SG90 nguồn Buck 5V-3A độc lập, cảm biến siêu âm HC-SR04 và Watchdog tự dừng 500ms.
+          </p>
+        </article>
+
+        <article class="glass-feature-card scroll-reveal" style="--reveal-delay: 220ms;">
+          <div class="feature-icon-box">⚡</div>
+          <h3 data-i18n="feat3Title">Edge Cloud 0đ — Độ Trễ Tức Thì</h3>
+          <p data-i18n="feat3Desc">
+            Cloudflare Workers xác thực OAuth2 RS256 bằng Web Crypto API, nén ảnh bằng chứng 320×240 (&lt;150KB) đồng bộ realtime tới mọi điện thoại.
+          </p>
+        </article>
+
+        <article class="glass-feature-card scroll-reveal" style="--reveal-delay: 330ms;">
+          <div class="feature-icon-box">🌿</div>
+          <h3 data-i18n="feat4Title">Đo Lường Tác Động Môi Trường &amp; Mã QR</h3>
+          <p data-i18n="feat4Desc">
+            Tự động quy đổi từng món rác thu gom sang gam nhựa tái chế và lượng CO₂ tiết kiệm (1 chai PET = 18g nhựa = 27g CO₂), kèm mã QR trực tiếp cho khán giả.
+          </p>
+        </article>
+      </div>
+    </section>
+
+    <!-- 3 CHẾ ĐỘ VẬN HÀNH -->
+    <section>
+      <div class="section-head scroll-reveal">
+        <h2 class="section-title" data-i18n="homeArchTitle">3 Chế Độ Vận Hành Thông Minh</h2>
+      </div>
+      <div class="arch-grid">
+        <article class="arch-card tier-1 scroll-reveal" style="--reveal-delay: 0ms;">
+          <span class="arch-badge" data-i18n="arch1Badge">CHẾ ĐỘ CHÍNH</span>
+          <h3 style="font-size: 16px;" data-i18n="arch1Title">Gemini Robotics-ER 2 Live</h3>
+          <p style="font-size: 13px; color: var(--text-secondary);" data-i18n="arch1Desc">
+            Truyền luồng video/giọng nói thời gian thực và gọi hàm Function Calling (BLOCKING) điều khiển tay kẹp chuẩn xác.
+          </p>
+        </article>
+
+        <article class="arch-card tier-2 scroll-reveal" style="--reveal-delay: 130ms;">
+          <span class="arch-badge" data-i18n="arch2Badge">DỰ PHÒNG 1</span>
+          <h3 style="font-size: 16px;" data-i18n="arch2Title">Vertex AI GenerateContent</h3>
+          <p style="font-size: 13px; color: var(--text-secondary);" data-i18n="arch2Desc">
+            Khi Wi-Fi hội trường chập chờn, tự động chuyển sang phân tích ảnh tĩnh độ trễ ổn định với thinking_level MEDIUM.
+          </p>
+        </article>
+
+        <article class="arch-card tier-3 scroll-reveal" style="--reveal-delay: 260ms;">
+          <span class="arch-badge" data-i18n="arch3Badge">DỰ PHÒNG 2 (OFFLINE)</span>
+          <h3 style="font-size: 16px;" data-i18n="arch3Title">YOLO26s Fine Tuned + OpenCV ArUco</h3>
+          <p style="font-size: 13px; color: var(--text-secondary);" data-i18n="arch3Desc">
+            Chạy 100% cục bộ trên GPU RTX 3050, tự nhận diện chai nhựa PET và định vị trạm thùng rác bằng mã ArUco ID:0.
+          </p>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <!-- Chân trang Footer -->
+  <div id="appFooter"></div>
+</body>
+</html>

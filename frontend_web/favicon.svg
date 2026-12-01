@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="ecoTile" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="48%" stop-color="#06b6d4"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+    <linearGradient id="ecoTileGloss" x1="10" y1="4" x2="54" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.48"/>
+      <stop offset="55%" stop-color="#ffffff" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="ecoInner" x1="12" y1="10" x2="52" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#071e26" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#0b1530" stop-opacity="0.95"/>
+    </linearGradient>
+    <linearGradient id="ecoLeaf" x1="34" y1="12" x2="52" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6ee7b7"/>
+      <stop offset="100%" stop-color="#2dd4bf"/>
+    </linearGradient>
+    <linearGradient id="ecoBeam" x1="16" y1="22" x2="48" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a7f3d0"/>
+      <stop offset="50%" stop-color="#67e8f9"/>
+      <stop offset="100%" stop-color="#c4b5fd"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer Glowing Squircle -->
+  <rect x="2" y="2" width="60" height="60" rx="17" fill="url(#ecoTile)"/>
+  <rect x="4.5" y="4.5" width="55" height="55" rx="14.5" fill="url(#ecoInner)"/>
+  <!-- Glass Top Specular Gloss -->
+  <path d="M16 5.5H48C53.2 5.5 57.5 9.8 57.5 15V22C46 28 24 28 6.5 22V15C6.5 9.8 10.8 5.5 16 5.5Z" fill="url(#ecoTileGloss)"/>
+
+  <!-- Futuristic Rover Chassis + Optical Visor -->
+  <path d="M16 32C16 23.5 22.8 17 31.5 17H33C41.5 17 48 23.5 48 32V36.5C48 40.4 44.9 43.5 41 43.5H23C19.1 43.5 16 40.4 16 36.5V32Z" fill="url(#ecoBeam)" fill-opacity="0.14" stroke="url(#ecoBeam)" stroke-width="2.4" stroke-linejoin="round"/>
+
+  <!-- AI Core Eye -->
+  <rect x="22" y="25.5" width="20" height="10" rx="5" fill="#031218" stroke="#2dd4bf" stroke-width="1.8"/>
+  <circle cx="28" cy="30.5" r="2.7" fill="#34d399"/>
+  <circle cx="36" cy="30.5" r="2.7" fill="#38bdf8"/>
+  <path d="M30.5 30.5H33.5" stroke="#a5f3fc" stroke-width="1.5" stroke-linecap="round"/>
+
+  <!-- Organic Eco Leaf Sprout -->
+  <path d="M38 14.5C43.5 11.2 49.5 12.2 51.5 17.6C46.3 20.6 40.5 19.6 38 14.5Z" fill="url(#ecoLeaf)"/>
+  <path d="M39.5 15.8C42.5 15.2 45.8 15.8 48.2 17.2" stroke="#042f2e" stroke-width="1.3" stroke-linecap="round"/>
+
+  <!-- Twin Rover Wheels & Axle -->
+  <path d="M21 48H43" stroke="url(#ecoBeam)" stroke-width="2.4" stroke-linecap="round"/>
+  <circle cx="22" cy="48" r="4.2" fill="#071e26" stroke="#34d399" stroke-width="2.3"/>
+  <circle cx="42" cy="48" r="4.2" fill="#071e26" stroke="#38bdf8" stroke-width="2.3"/>
+  <circle cx="22" cy="48" r="1.4" fill="#6ee7b7"/>
+  <circle cx="42" cy="48" r="1.4" fill="#7dd3fc"/>
+</svg>

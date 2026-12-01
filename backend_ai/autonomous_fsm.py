@@ -1,0 +1,1140 @@
+"""
+EcoRover AI — Máy Trạng Thái Tự Hành 5 Pha (Autonomous FSM) — Mặc định HYBRID
+Chế độ HYBRID (Song song OpenVINO YOLO26s liên tục + Gemini ER-2 định kỳ 10s bất đồng bộ):
+  - Luồng Offline (OpenVINO YOLO26s + ArUco ID=0) chạy liên tục mọi khung hình (khung XANH LÁ)
+    để bám mục tiêu mượt mà không bao giờ bị nghẽn bởi độ trễ mạng.
+  - Luồng Online ER-2 định kỳ mỗi `HYBRID_ER2_INTERVAL_SEC` (mặc định 10 giây) kích hoạt 1 tác vụ
+    chạy bất đồng bộ ở luồng nền (khung CYAN) để xác nhận lại rác, phát hiện giấy vo tròn/vật ở xa
+    mà OpenVINO chưa thấy, và lưu `reason` tiếng Việt đẩy lên `/live`.
+  - Tự động tạm bỏ qua lượt gọi định kỳ khi xe đang ở bước kẹp/thả rác (hoặc đang mang rác về trạm ArUco).
+  - Khi ER-2 phát hiện mục tiêu mà OpenVINO chưa bắt được -> dùng tọa độ ER-2 dẫn xe tiến lại gần
+    cho đến khi OpenVINO nhìn thấy và tiếp quản hoàn toàn.
+  - Chống Rate Limit 429: khi ER-2 báo 429, đặt `er2_cooldown_until = now + 25s` và chạy 100% bằng OpenVINO.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from datetime import datetime
+import os
+import threading
+import time
+from enum import Enum
+from typing import Any, Callable
+
+import numpy as np
+
+from cloud_sync import CloudSyncClient, normalize_waste_type
+from gemini_er2 import (
+    LIVE_MODEL,
+    GeminiER2Engine,
+    GeminiER2LiveSession,
+    action_from_box,
+    compute_box_metrics,
+)
+from robot_client import RobotClient
+from vision_local import LocalVisionEngine, detect_aruco_zone
+
+
+class FSMPhase(str, Enum):
+    IDLE = "IDLE"
+    PAN_SCAN_TRASH = "PAN_SCAN_TRASH"
+    ALIGN_BODY_TO_CAM = "ALIGN_BODY_TO_CAM"
+    APPROACH_AND_GRAB = "APPROACH_AND_GRAB"
+    PAN_FIND_ZONE = "PAN_FIND_ZONE"
+    RETURN_AND_DROP = "RETURN_AND_DROP"
+    EMERGENCY_STOP = "EMERGENCY_STOP"
+
+
+VALID_ENGINES = {"HYBRID", "ER2_SNAPSHOT", "OFFLINE_YOLO", "ER2_LIVE"}
+
+FIVE_PHASES_ORDER = [
+    FSMPhase.PAN_SCAN_TRASH.value,
+    FSMPhase.ALIGN_BODY_TO_CAM.value,
+    FSMPhase.APPROACH_AND_GRAB.value,
+    FSMPhase.PAN_FIND_ZONE.value,
+    FSMPhase.RETURN_AND_DROP.value,
+]
+
+SCAN_ANGLES = [90, 45, 20, 90, 135, 160]
+
+
+def classify_zone_35_65(x_center_norm: float) -> str:
+    """Phân vùng ngang chuẩn 35% - 65% của khung hình."""
+    if x_center_norm < 0.35:
+        return "LEFT"
+    if x_center_norm > 0.65:
+        return "RIGHT"
+    return "CENTER"
+
+
+class AutonomousFSM:
+    GrabYmaxThreshold: float = 0.82
+    DropYmaxThreshold: float = 0.74
+
+    def __init__(
+        self,
+        robot: RobotClient,
+        gemini_engine: GeminiER2Engine,
+        local_vision: LocalVisionEngine,
+        cloud_sync: CloudSyncClient,
+        default_engine: str = "HYBRID",
+        hybrid_er2_interval_sec: float | None = None,
+        on_state_change: Callable[[], Any] | None = None,
+    ) -> None:
+        self.robot = robot
+        self.gemini = gemini_engine
+        self.local_vision = local_vision
+        self.cloud_sync = cloud_sync
+        req_eng = (default_engine or "HYBRID").strip().upper()
+        self.active_engine = req_eng if req_eng in VALID_ENGINES else "HYBRID"
+        self.hybrid_er2_interval_sec: float = max(
+            0.05,
+            float(
+                hybrid_er2_interval_sec
+                if hybrid_er2_interval_sec is not None
+                else os.getenv("HYBRID_ER2_INTERVAL_SEC", "10.0")
+            ),
+        )
+        self.on_state_change = on_state_change
+
+        self.running: bool = False
+        self.continuous: bool = True
+        self.phase: FSMPhase = FSMPhase.IDLE
+        self.user_prompt: str = ""
+        self.session_id: str | None = None
+
+        self.scan_idx: int = 0
+        self.lost_ticks: int = 0
+        self.yolo_miss_streak: int = 0
+        self.carrying_trash: bool = False
+        self.is_grabbing_or_dropping: bool = False
+        self.locked_waste_type: str = "plastic_bottle"
+        self.locked_confidence: float = 0.90
+        self.locked_reason: str = ""
+        self.evidence_frame: np.ndarray | None = None
+
+        # Trạng thái song song 2 luồng cho HYBRID (OpenVINO liên tục + ER-2 định kỳ 10s bất đồng bộ)
+        self.yolo_detection: dict[str, Any] | None = None
+        self.aruco_detection: dict[str, Any] | None = None
+        self.er2_detection: dict[str, Any] | None = None
+        self.er2_detection_ts: float = 0.0
+        self.er2_guidance_active: bool = False
+        self.last_hybrid_er2_trigger_ts: float = 0.0
+        self._er2_verified_current_target: bool = False
+        self._er2_verify_task: asyncio.Task | None = None
+
+        self.cycles_completed: int = 0
+        self.last_detection: dict[str, Any] | None = None
+        self.last_action_note: str = f"Sẵn sàng (HYBRID: OpenVINO + ER-2 {self.hybrid_er2_interval_sec:.0f}s)"
+        self._task: asyncio.Task | None = None
+        self._frame_provider: Callable[[], np.ndarray] | None = None
+        self.live_session: GeminiER2LiveSession | None = None
+
+        # Nhật ký Terminal Thị Giác (hiển thị OpenVINO chạy lúc nào, gọi ER-2 lúc nào trên /cockpit)
+        self._events_lock = threading.Lock()
+        self._ai_events: deque[dict[str, Any]] = deque(maxlen=80)
+        self._ai_event_seq: int = 0
+        self._last_ov_log_ts: float = 0.0
+        self._last_ov_log_sig: str = ""
+        self._last_tracker_log_ts: float = 0.0
+        self._last_skip_log_ts: float = 0.0
+        self.record_ai_event(
+            "HYBRID",
+            f"Khởi tạo bộ não {self.active_engine} (OpenVINO liên tục + ER-2 định kỳ {self.hybrid_er2_interval_sec:.0f}s)",
+            "info",
+        )
+
+    def set_engine(self, engine_name: str) -> dict[str, Any]:
+        req = (engine_name or "HYBRID").strip().upper()
+        if req not in VALID_ENGINES:
+            raise ValueError(f"Engine không hợp lệ: {engine_name}")
+        if req == "ER2_LIVE":
+            live_check = self.gemini.check_live_availability()
+            if not live_check["ok"]:
+                self.active_engine = "HYBRID"
+                self.last_action_note = live_check["notice"]
+                return {**live_check, "active_engine": "HYBRID"}
+        self.active_engine = req
+        self.last_action_note = f"Đã chuyển sang chế độ {self.active_engine}"
+        return {
+            "ok": True,
+            "active_engine": self.active_engine,
+            "notice": f"Đã chuyển sang {self.active_engine}",
+        }
+
+    def set_prompt(self, prompt: str) -> str:
+        self.user_prompt = (prompt or "").strip()[:300]
+        return self.user_prompt
+
+    async def send_prompt_live_aware(self, prompt: str) -> dict[str, Any]:
+        saved = self.set_prompt(prompt)
+        pushed_to_live = False
+        if self.live_session and self.live_session.active and saved:
+            pushed_to_live = await self.live_session.send_prompt(saved)
+            self.last_action_note = f"Live Session nhận lệnh: {saved}"
+        return {"prompt": saved, "pushed_to_live": pushed_to_live}
+
+    async def _notify_state_change(self) -> None:
+        if self.on_state_change:
+            res = self.on_state_change()
+            if asyncio.iscoroutine(res):
+                await res
+
+    def record_ai_event(self, source: str, message: str, level: str = "info") -> dict[str, Any]:
+        """Ghi 1 dòng log có dấu thời gian vào Terminal Thị giác OpenVINO / ER-2."""
+        now = time.time()
+        ts_str = datetime.fromtimestamp(now).strftime("%H:%M:%S.%f")[:-3]
+        with self._events_lock:
+            self._ai_event_seq += 1
+            ev = {
+                "id": self._ai_event_seq,
+                "ts": now,
+                "time": ts_str,
+                "source": str(source or "HYBRID").upper(),
+                "level": str(level or "info").lower(),
+                "message": str(message or "").strip()[:220],
+            }
+            self._ai_events.append(ev)
+            return ev
+
+    def get_ai_events(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._events_lock:
+            return list(self._ai_events)[-limit:]
+
+    def clear_ai_events(self) -> None:
+        with self._events_lock:
+            self._ai_events.clear()
+        self.record_ai_event("HYBRID", "Đã xóa nhật ký Terminal Thị giác.", "info")
+
+    def _log_openvino_observation(self, yolo_det: dict[str, Any]) -> None:
+        """Ghi log OpenVINO thông minh: ghi ngay khi đổi mục tiêu / bàn giao, và nhịp tim 2.5s khi quét nền."""
+        now_mono = time.monotonic()
+        found = bool(yolo_det.get("found"))
+        er2_tracked = bool(yolo_det.get("er2_tracked"))
+        wtype = str(yolo_det.get("target_type") or "none")
+        conf_pct = int(round(float(yolo_det.get("confidence") or 0.0) * 100))
+        zone = str(yolo_det.get("zone") or "NONE")
+        fps = float(yolo_det.get("yolo_fps") or self.local_vision.yolo_fps or 0.0)
+        dev_short = "iGPU" if self.local_vision.device != "cpu" else "CPU"
+        raw_top = str(yolo_det.get("raw_top") or self.local_vision.last_raw_top or "RAW: none")
+
+        if er2_tracked:
+            if (now_mono - self._last_tracker_log_ts) >= 2.0:
+                self._last_tracker_log_ts = now_mono
+                rem = float(yolo_det.get("er2_track_remaining_sec") or 0.0)
+                score = int(round(float(yolo_det.get("match_score") or 0.0) * 100))
+                self.record_ai_event(
+                    "TRACKER",
+                    f"Bám vật khó ER-2: {wtype} ({zone} • khớp ảnh {score}%, còn {rem:.1f}s) • {fps:.1f} FPS",
+                    "info",
+                )
+            return
+
+        sig = f"{'F' if found else 'N'}:{wtype}"
+        changed = sig != self._last_ov_log_sig
+        if changed:
+            self._last_ov_log_sig = sig
+            self._last_ov_log_ts = now_mono
+            if found:
+                self.record_ai_event(
+                    "OPENVINO",
+                    f"Khóa mục tiêu: {wtype} ({conf_pct}%, {zone}) • {fps:.1f} FPS ({dev_short})",
+                    "ok",
+                )
+            else:
+                self.record_ai_event(
+                    "OPENVINO",
+                    f"Không thấy vật đạt ngưỡng — tiếp tục quét ({fps:.1f} FPS | {raw_top})",
+                    "info",
+                )
+            return
+
+        if (now_mono - self._last_ov_log_ts) >= 2.5:
+            self._last_ov_log_ts = now_mono
+            if found:
+                self.record_ai_event(
+                    "OPENVINO",
+                    f"Bám liên tục: {wtype} ({conf_pct}%, {zone}) • {fps:.1f} FPS ({dev_short})",
+                    "info",
+                )
+            else:
+                self.record_ai_event(
+                    "OPENVINO",
+                    f"Quét liên tục • {fps:.1f} FPS ({dev_short}) | Trống | {raw_top}",
+                    "info",
+                )
+
+    def _handle_er2_tracker_drop_if_needed(self, yolo_det: dict[str, Any]) -> None:
+        """Nếu bộ bám ảnh xác nhận vật thể ER-2 đã rời khung hình -> xóa ngay khung tĩnh & hủy dẫn đường!"""
+        if yolo_det.get("er2_tracker_dropped"):
+            self.er2_guidance_active = False
+            self.er2_detection = None
+            self.er2_detection_ts = 0.0
+            self.record_ai_event(
+                "TRACKER",
+                "Vật thể ER-2 đã rời khung hình / đổi vị trí -> Tắt khung bám ngay (0 khung ma)",
+                "info",
+            )
+
+    def update_continuous_offline_vision(
+        self,
+        yolo_det: dict[str, Any],
+        aruco_det: dict[str, Any],
+    ) -> None:
+        """Cập nhật kết quả chạy nền liên tục của OpenVINO + ArUco để vẽ HUD mượt và ghi Terminal."""
+        self.yolo_detection = yolo_det
+        self.aruco_detection = aruco_det
+        self._handle_er2_tracker_drop_if_needed(yolo_det)
+        self._log_openvino_observation(yolo_det)
+        if not self.running:
+            if aruco_det.get("found"):
+                self.last_detection = aruco_det
+            elif yolo_det.get("found") or self.active_engine in ("HYBRID", "OFFLINE_YOLO"):
+                self.last_detection = yolo_det
+
+    def is_er2_periodic_in_flight(self) -> bool:
+        return self._er2_verify_task is not None and not self._er2_verify_task.done()
+
+    def get_hybrid_er2_next_in_sec(self) -> float:
+        if self.last_hybrid_er2_trigger_ts <= 0.0:
+            return 0.0
+        elapsed = time.monotonic() - self.last_hybrid_er2_trigger_ts
+        return max(0.0, round(self.hybrid_er2_interval_sec - elapsed, 1))
+
+    def should_skip_periodic_er2(self, active_det: dict[str, Any] | None = None) -> bool:
+        """
+        Tự động tạm bỏ qua lượt gọi ER-2 định kỳ 10s khi xe đang ở bước kẹp/thả rác
+        (đang thực thi G/D, đang mang rác về trạm ArUco ở Pha 4–5, hoặc mục tiêu đã vào tầm kẹp ymax >= 0.82).
+        """
+        if self.is_grabbing_or_dropping or self.carrying_trash:
+            return True
+        if self.phase in (
+            FSMPhase.PAN_FIND_ZONE,
+            FSMPhase.RETURN_AND_DROP,
+            FSMPhase.EMERGENCY_STOP,
+        ):
+            return True
+        if self.phase == FSMPhase.APPROACH_AND_GRAB and active_det and active_det.get("found"):
+            metrics = compute_box_metrics(active_det.get("box_2d") or [0, 0, 0, 0])
+            if metrics["zone"] == "CENTER" and metrics["ymax_norm"] >= self.GrabYmaxThreshold:
+                return True
+        return False
+
+    def get_active_er2_guidance(self) -> dict[str, Any] | None:
+        """Trả về tọa độ dẫn đường từ ER-2 khi OpenVINO chưa bắt được (hiệu lực suốt chu kỳ 10s + đệm)."""
+        if not self.er2_guidance_active or not self.er2_detection or not self.er2_detection.get("found"):
+            return None
+        ttl = max(self.hybrid_er2_interval_sec + 2.5, 12.5)
+        if (time.time() - self.er2_detection_ts) > ttl:
+            self.er2_guidance_active = False
+            return None
+        return self.er2_detection
+
+    async def _async_hybrid_er2_scan(self, frame_bgr: np.ndarray) -> None:
+        """
+        Tác vụ ER-2 chạy hoàn toàn bất đồng bộ ở luồng nền mỗi HYBRID_ER2_INTERVAL_SEC (10s):
+        - KHÔNG bao giờ khóa vòng lặp video / OpenVINO YOLO26s.
+        - Xác nhận lại loại rác & lưu `reason` tiếng Việt để đẩy lên `/live`.
+        - Nếu OpenVINO chưa thấy (giấy vo tròn hoặc chai ở xa), bật cờ `er2_guidance_active` để dẫn xe lại gần.
+        - Nếu gặp lỗi 429 -> hồi chiêu 25s, OpenVINO tiếp tục chạy 100% không gián đoạn.
+        """
+        try:
+            if self.should_skip_periodic_er2() or not self.gemini.is_configured():
+                return
+            if self.gemini.get_er2_cooldown_remaining() > 0:
+                return
+
+            self.record_ai_event(
+                "ER2",
+                f"▶ Gọi Gemini ER-2 (chu kỳ {self.hybrid_er2_interval_sec:.0f}s • bất đồng bộ nền, KHÔNG khóa OpenVINO)...",
+                "warn",
+            )
+            await self._notify_state_change()
+
+            er2_det = await self.gemini.analyze_snapshot(
+                frame_bgr,
+                task_mode="trash",
+                user_prompt=self.user_prompt,
+                wait_for_rate_limit=False,
+            )
+            if er2_det.get("throttled"):
+                return
+            if self.should_skip_periodic_er2():
+                self.record_ai_event(
+                    "HYBRID",
+                    "⏭ Bỏ qua kết quả ER-2 vì xe vừa chuyển sang bước kẹp/thả rác",
+                    "info",
+                )
+                return
+
+            if er2_det.get("ok"):
+                self.er2_detection = er2_det
+                self.er2_detection_ts = time.time()
+                lat_ms = int(er2_det.get("latency_ms") or 0)
+                lat_tag = f" ({lat_ms}ms)" if lat_ms > 0 else ""
+                if er2_det.get("found"):
+                    self.locked_waste_type = normalize_waste_type(
+                        str(er2_det.get("target_type") or self.locked_waste_type)
+                    )
+                    self.locked_confidence = float(er2_det.get("confidence") or self.locked_confidence)
+                    er2_reason = str(er2_det.get("reason") or "").strip()
+                    if er2_reason:
+                        self.locked_reason = er2_reason
+
+                    # Chỉ xem là OpenVINO tự thấy nếu found=True và KHÔNG phải đang bám ké từ ER-2
+                    yolo_raw_sees_now = bool(
+                        self.yolo_detection
+                        and self.yolo_detection.get("found")
+                        and not self.yolo_detection.get("er2_tracked")
+                    )
+                    track_ttl = max(self.hybrid_er2_interval_sec + 1.5, 11.5)
+                    if not yolo_raw_sees_now:
+                        live_now = self._frame_provider() if self._frame_provider is not None else None
+                        seeded_ok = self.local_vision.tracker.seed_from_er2(
+                            er2_det,
+                            frame_bgr=frame_bgr,
+                            live_frame_bgr=live_now,
+                            ttl_sec=track_ttl,
+                        )
+                        if seeded_ok:
+                            self.er2_guidance_active = True
+                            self.last_action_note = (
+                                f"[ER-2 10s Dẫn đường: {self.locked_waste_type}] {er2_reason}"
+                            )
+                            self.record_ai_event(
+                                "ER2",
+                                f"✓ ER-2{lat_tag}: {self.locked_waste_type} ({self.locked_confidence:.0%}, {er2_det.get('zone', 'CENTER')}) -> Đã khớp khung sống & bám {track_ttl:.0f}s | {er2_reason}",
+                                "ok",
+                            )
+                        else:
+                            # Trong 1.5s chờ ER-2, vật đã biến mất khỏi camera -> hủy khung ma ngay!
+                            self.er2_guidance_active = False
+                            self.er2_detection = None
+                            self.er2_detection_ts = 0.0
+                            self.record_ai_event(
+                                "TRACKER",
+                                f"⏭ ER-2{lat_tag} thấy {self.locked_waste_type} trên ảnh cũ nhưng vật đã rời khung sống -> Hủy khung ma",
+                                "info",
+                            )
+                    else:
+                        self.er2_guidance_active = False
+                        self.last_action_note = (
+                            f"[ER-2 10s Xác nhận: {self.locked_waste_type}] {er2_reason}"
+                        )
+                        self.record_ai_event(
+                            "ER2",
+                            f"✓ ER-2{lat_tag} xác nhận: {self.locked_waste_type} ({self.locked_confidence:.0%}) | {er2_reason}",
+                            "ok",
+                        )
+                    self._er2_verified_current_target = True
+                else:
+                    self.er2_guidance_active = False
+                    self.record_ai_event(
+                        "ER2",
+                        f"• ER-2{lat_tag}: Không có rác tái chế ({er2_det.get('reason', '')})",
+                        "info",
+                    )
+                    yolo_det = self.yolo_detection
+                    if (
+                        yolo_det
+                        and yolo_det.get("found")
+                        and not yolo_det.get("er2_tracked")
+                        and float(yolo_det.get("confidence") or 0.0) < 0.50
+                    ):
+                        suspect_box = yolo_det.get("box_2d") or [0, 0, 0, 0]
+                        self.local_vision.tracker.suppress_false_positive_region(suspect_box, duration_sec=6.0)
+                        self.yolo_detection = None
+                        if self.phase == FSMPhase.APPROACH_AND_GRAB:
+                            await self.robot.send_command("S")
+                            self._er2_verified_current_target = False
+                            self.phase = FSMPhase.PAN_SCAN_TRASH
+                        self.last_action_note = f"[ER-2 Loại trừ đồ vật không phải rác]: {er2_det.get('reason', '')}"
+                        self.record_ai_event("HYBRID", self.last_action_note, "warn")
+            else:
+                if er2_det.get("in_cooldown") or er2_det.get("rate_limited"):
+                    cd = er2_det.get("cooldown_remaining_sec", 25)
+                    self.last_action_note = f"ER-2 dính 429 -> Hồi chiêu {cd:.0f}s, chạy 100% bằng OpenVINO!"
+                    self.record_ai_event("ER2", f"⚠ 429 Quota -> Hồi chiêu {cd:.0f}s, tiếp tục 100% OpenVINO", "err")
+                else:
+                    self.record_ai_event("ER2", f"✗ Lỗi gọi ER-2: {er2_det.get('reason', 'Unknown')}", "err")
+            await self._notify_state_change()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+    def maybe_trigger_periodic_er2(
+        self,
+        frame_bgr: np.ndarray,
+        active_det: dict[str, Any] | None = None,
+    ) -> bool:
+        """Kích hoạt 1 lượt ER-2 bất đồng bộ ở nền mỗi HYBRID_ER2_INTERVAL_SEC (10s), bỏ qua khi kẹp/thả hoặc 429."""
+        if self.active_engine != "HYBRID":
+            return False
+        if self.should_skip_periodic_er2(active_det=active_det):
+            now_m = time.monotonic()
+            if (
+                self.last_hybrid_er2_trigger_ts > 0.0
+                and (now_m - self.last_hybrid_er2_trigger_ts) >= self.hybrid_er2_interval_sec
+                and (now_m - self._last_skip_log_ts) >= 3.0
+            ):
+                self._last_skip_log_ts = now_m
+                self.record_ai_event(
+                    "HYBRID",
+                    f"⏭ Tạm bỏ qua ER-2 định kỳ (xe đang ở bước kẹp/thả hoặc {self.phase.value})",
+                    "info",
+                )
+            return False
+        if not self.gemini.is_configured() or self.gemini.get_er2_cooldown_remaining() > 0:
+            return False
+        if self.gemini.calls_used >= self.gemini.max_calls:
+            return False
+        if self.is_er2_periodic_in_flight():
+            return False
+
+        now_mono = time.monotonic()
+        if (
+            self.last_hybrid_er2_trigger_ts > 0.0
+            and (now_mono - self.last_hybrid_er2_trigger_ts) < self.hybrid_er2_interval_sec
+        ):
+            return False
+
+        self.last_hybrid_er2_trigger_ts = now_mono
+        self._er2_verify_task = asyncio.create_task(self._async_hybrid_er2_scan(frame_bgr.copy()))
+        return True
+
+    async def execute_live_tool(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Thực thi BLOCKING Function Calling do Gemini Robotics-ER 2 Live Session gọi về."""
+        name = (tool_name or "").strip()
+
+        if name == "move_rover":
+            direction = str(args.get("direction") or "S").strip().upper()
+            if direction not in {"F", "B", "L", "R", "S"}:
+                return {"ok": False, "error": f"Hướng không hợp lệ: {direction}"}
+            entry = await self.robot.send_command(direction)
+            self.phase = FSMPhase.RETURN_AND_DROP if self.carrying_trash else FSMPhase.APPROACH_AND_GRAB
+            self.last_action_note = f"[LIVE TOOL] move_rover('{direction}') -> {entry['reply']}"
+            await self._notify_state_change()
+            return {"ok": True, "reply": entry["reply"], "drive_state": self.robot.drive_state}
+
+        if name == "operate_claw":
+            action = str(args.get("action") or "G").strip().upper()
+            if action not in {"G", "D"}:
+                return {"ok": False, "error": f"Lệnh kẹp không hợp lệ: {action}"}
+            await self.robot.send_command("S")
+            entry = await self.robot.send_command(action)
+            if action == "G":
+                self.carrying_trash = True
+                self.phase = FSMPhase.PAN_FIND_ZONE
+                if self._frame_provider is not None:
+                    self.evidence_frame = self._frame_provider().copy()
+                self.last_action_note = f"[LIVE TOOL] Kẹp rác thành công ({entry['reply']})"
+                await self._notify_state_change()
+                return {"ok": True, "reply": entry["reply"], "carrying_trash": True}
+
+            self.carrying_trash = False
+            snap = (
+                self.evidence_frame
+                if self.evidence_frame is not None
+                else (
+                    self._frame_provider()
+                    if self._frame_provider is not None
+                    else np.zeros((240, 320, 3), dtype=np.uint8)
+                )
+            )
+            sync_res = await self.cloud_sync.push_collection_log(
+                frame_bgr=snap,
+                waste_type=self.locked_waste_type,
+                confidence=self.locked_confidence,
+                session_id=self.session_id,
+                source="auto_er2_live",
+                note=f"Live Session Cycle #{self.cycles_completed + 1} ({entry['reply']})",
+            )
+            self.cycles_completed += 1
+            self.phase = FSMPhase.PAN_SCAN_TRASH
+            self.last_action_note = (
+                f"[LIVE TOOL] Thả rác ({entry['reply']}) & Cloud: "
+                f"{'OK' if sync_res.get('ok') else sync_res.get('error')}"
+            )
+            await self._notify_state_change()
+            return {
+                "ok": True,
+                "reply": entry["reply"],
+                "carrying_trash": False,
+                "cloud_synced": bool(sync_res.get("ok")),
+                "cycles_completed": self.cycles_completed,
+            }
+
+        if name == "set_camera_neck":
+            raw_angle = int(args.get("angle", 90))
+            entry = await self.robot.send_command(f"P{raw_angle}")
+            self.phase = FSMPhase.PAN_FIND_ZONE if self.carrying_trash else FSMPhase.PAN_SCAN_TRASH
+            self.last_action_note = f"[LIVE TOOL] set_camera_neck({self.robot.cam_angle}°) -> {entry['reply']}"
+            await self._notify_state_change()
+            return {"ok": True, "reply": entry["reply"], "cam_angle": self.robot.cam_angle}
+
+        if name == "report_vision_target":
+            found = bool(args.get("found", False))
+            target_type = str(args.get("target_type") or ("plastic_bottle" if found else "none")).strip().lower()
+            box_2d = (
+                [
+                    int(args.get("ymin", 0)),
+                    int(args.get("xmin", 0)),
+                    int(args.get("ymax", 0)),
+                    int(args.get("xmax", 0)),
+                ]
+                if found
+                else [0, 0, 0, 0]
+            )
+            metrics = compute_box_metrics(box_2d)
+            suggested = action_from_box(found, metrics["box_2d"])
+            note = str(args.get("note") or "").strip()
+            det_obj = {
+                "ok": True,
+                "engine": "ER2_LIVE",
+                "source_stream": "ER2",
+                "found": found,
+                "target_type": target_type,
+                "confidence": 0.95 if found else 0.0,
+                "box_2d": metrics["box_2d"],
+                "suggested_action": suggested,
+                "reason": note or f"Live Session phát hiện {target_type} ({metrics['zone']})",
+                "x_center_norm": metrics["x_center_norm"],
+                "ymax_norm": metrics["ymax_norm"],
+                "zone": metrics["zone"],
+            }
+            self.er2_detection = det_obj
+            self.er2_detection_ts = time.time()
+            self.last_detection = det_obj
+            if found and target_type != "drop_zone" and not self.carrying_trash:
+                self.locked_waste_type = target_type
+                if self._frame_provider is not None:
+                    self.evidence_frame = self._frame_provider().copy()
+            await self._notify_state_change()
+            return {"ok": True, "reply": "HUD_UPDATED", "zone": metrics["zone"], "suggested_action": suggested}
+
+        return {"ok": False, "error": f"Unknown tool: {name}"}
+
+    async def detect_trash_phase1(self, frame_bgr: np.ndarray) -> dict[str, Any]:
+        """
+        Nhận diện rác ở Pha 1 (PAN_SCAN_TRASH):
+        - OFFLINE_YOLO : chỉ dùng YOLO.
+        - ER2_SNAPSHOT : gọi ER-2 (nếu dính 429/lỗi mạng thì tự động fallback sang YOLO).
+        - HYBRID       : chạy YOLO trước; nếu thấy -> kích hoạt xác nhận ER-2 bất đồng bộ đúng 1 lần;
+                         nếu YOLO không thấy gì sau 2 nhịp quét -> gọi ER-2 chọn lọc 1 lần.
+        """
+        if self.active_engine == "OFFLINE_YOLO":
+            det = await asyncio.to_thread(self.local_vision.detect_trash_yolo, frame_bgr)
+            self.yolo_detection = det
+            self.last_detection = det
+            return det
+
+        if self.active_engine == "ER2_SNAPSHOT":
+            det = await self.gemini.analyze_snapshot(
+                frame_bgr,
+                task_mode="trash",
+                user_prompt=self.user_prompt,
+                wait_for_rate_limit=False,
+            )
+            if det.get("ok"):
+                self.er2_detection = det
+                self.er2_detection_ts = time.time()
+            elif self.running:
+                yolo_det = await asyncio.to_thread(self.local_vision.detect_trash_yolo, frame_bgr)
+                yolo_det["fallback_from"] = "ER2_SNAPSHOT"
+                self.yolo_detection = yolo_det
+                det = yolo_det
+            self.last_detection = det
+            return det
+
+        # Chế độ mặc định HYBRID: OpenVINO YOLO26s chạy liên tục mọi khung hình (0 bị khóa);
+        # ER-2 kích hoạt bất đồng bộ mỗi HYBRID_ER2_INTERVAL_SEC (10s) ở luồng nền.
+        yolo_det = await asyncio.to_thread(self.local_vision.detect_trash_yolo, frame_bgr)
+        self.yolo_detection = yolo_det
+        self._handle_er2_tracker_drop_if_needed(yolo_det)
+        self._log_openvino_observation(yolo_det)
+
+        if yolo_det.get("found"):
+            self.yolo_miss_streak = 0
+            if not yolo_det.get("er2_tracked"):
+                if self.er2_guidance_active:
+                    self.record_ai_event(
+                        "HYBRID",
+                        f"★ OpenVINO nhìn thấy {yolo_det.get('target_type')} ({float(yolo_det.get('confidence', 0)):.0%}) -> Tiếp quản từ ER-2!",
+                        "ok",
+                    )
+                self.er2_guidance_active = False
+            self.last_detection = yolo_det
+            self.maybe_trigger_periodic_er2(frame_bgr, active_det=yolo_det)
+            return yolo_det
+
+        # OpenVINO chưa thấy -> kích hoạt ER-2 bất đồng bộ nếu tới chu kỳ 10s (KHÔNG chờ chặn luồng!)
+        self.yolo_miss_streak += 1
+        self.maybe_trigger_periodic_er2(frame_bgr, active_det=None)
+
+        guided = self.get_active_er2_guidance()
+        if guided is not None:
+            self.last_detection = guided
+            return guided
+
+        self.last_detection = yolo_det
+        return yolo_det
+
+    async def detect_trash_phase3_tracking(self, frame_bgr: np.ndarray) -> dict[str, Any]:
+        """
+        Bám mục tiêu ở Pha 3 (APPROACH_AND_GRAB):
+        - OFFLINE_YOLO : chạy 100% bằng OpenVINO.
+        - HYBRID       : OpenVINO chạy liên tục và tiếp quản ngay khi nhìn thấy rác (0 chặn luồng).
+                         Mỗi 10s kích hoạt 1 tác vụ ER-2 bất đồng bộ (tự bỏ qua nếu đang vào tầm kẹp/thả).
+                         Nếu OpenVINO chưa thấy (giấy vo tròn hoặc chai ở xa), dùng bộ bám thích ứng ER-2
+                         (hoặc tọa độ ER-2) dẫn xe tiến lại gần cho đến khi OpenVINO bắt được và tiếp quản!
+        """
+        if self.active_engine in ("HYBRID", "OFFLINE_YOLO"):
+            yolo_det = await asyncio.to_thread(self.local_vision.detect_trash_yolo, frame_bgr)
+            self.yolo_detection = yolo_det
+            self._handle_er2_tracker_drop_if_needed(yolo_det)
+            self._log_openvino_observation(yolo_det)
+            if yolo_det.get("found"):
+                if not yolo_det.get("er2_tracked"):
+                    if self.er2_guidance_active:
+                        self.record_ai_event(
+                            "HYBRID",
+                            f"★ OpenVINO nhìn thấy {yolo_det.get('target_type')} ({float(yolo_det.get('confidence', 0)):.0%}) -> Tiếp quản từ ER-2!",
+                            "ok",
+                        )
+                    self.er2_guidance_active = False
+                self.last_detection = yolo_det
+                if self.active_engine == "HYBRID":
+                    self.maybe_trigger_periodic_er2(frame_bgr, active_det=yolo_det)
+                return yolo_det
+
+            if self.active_engine == "HYBRID":
+                self.maybe_trigger_periodic_er2(frame_bgr, active_det=None)
+                guided = self.get_active_er2_guidance()
+                if guided is not None:
+                    self.last_detection = guided
+                    return guided
+
+            self.last_detection = yolo_det
+            return yolo_det
+
+        # Chế độ thuần ER2_SNAPSHOT
+        det = await self.gemini.analyze_snapshot(
+            frame_bgr,
+            task_mode="trash",
+            user_prompt=self.user_prompt,
+            wait_for_rate_limit=False,
+        )
+        if not det.get("ok") and self.running:
+            det = await asyncio.to_thread(self.local_vision.detect_trash_yolo, frame_bgr)
+            self.yolo_detection = det
+        else:
+            self.er2_detection = det
+            self.er2_detection_ts = time.time()
+        self.last_detection = det
+        return det
+
+    async def detect_drop_zone(self, frame_bgr: np.ndarray) -> dict[str, Any]:
+        """
+        Tìm & bám biển ArUco ID=0 ở Pha 4–5:
+        - Ở HYBRID & OFFLINE_YOLO: chạy 100% bằng OpenCV ArUco cục bộ, KHÔNG gọi ER-2.
+        """
+        aruco_det = detect_aruco_zone(
+            frame_bgr,
+            target_id=0,
+            drop_ymax_threshold=self.DropYmaxThreshold,
+        )
+        self.aruco_detection = aruco_det
+        if aruco_det.get("found") or self.active_engine in ("HYBRID", "OFFLINE_YOLO"):
+            self.last_detection = aruco_det
+            return aruco_det
+
+        er2_zone = await self.gemini.analyze_snapshot(
+            frame_bgr,
+            task_mode="zone",
+            user_prompt=self.user_prompt,
+            wait_for_rate_limit=False,
+        )
+        if er2_zone.get("ok") and er2_zone.get("found") and not er2_zone.get("throttled"):
+            self.er2_detection = er2_zone
+            self.er2_detection_ts = time.time()
+            self.last_detection = er2_zone
+            return er2_zone
+
+        self.last_detection = aruco_det
+        return aruco_det
+
+    async def step_once(
+        self,
+        frame_bgr: np.ndarray,
+        detection_override: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Thực thi đúng 1 nhịp suy luận & điều khiển của máy trạng thái 5 pha."""
+        if self.phase in (FSMPhase.IDLE, FSMPhase.EMERGENCY_STOP):
+            self.phase = FSMPhase.PAN_SCAN_TRASH
+
+        # PHA 1: PAN_SCAN_TRASH
+        if self.phase == FSMPhase.PAN_SCAN_TRASH:
+            det = (
+                detection_override
+                if detection_override is not None
+                else await self.detect_trash_phase1(frame_bgr)
+            )
+            self.last_detection = det
+            if det.get("found"):
+                self.locked_waste_type = normalize_waste_type(str(det.get("target_type") or "plastic_bottle"))
+                self.locked_confidence = float(det.get("confidence") or 0.90)
+                det_reason = str(det.get("reason") or "").strip()
+                if det.get("source_stream") == "ER2" or not self.locked_reason:
+                    self.locked_reason = det_reason
+                self.evidence_frame = frame_bgr.copy()
+                self.lost_ticks = 0
+                self.phase = FSMPhase.ALIGN_BODY_TO_CAM
+                src_tag = det.get("source_stream", self.active_engine)
+                self.last_action_note = (
+                    f"[{src_tag}] Phát hiện {self.locked_waste_type} -> Căn hướng thân xe"
+                )
+            else:
+                angle = SCAN_ANGLES[self.scan_idx % len(SCAN_ANGLES)]
+                self.scan_idx += 1
+                await self.robot.send_command(f"P{angle}")
+                cd = self.gemini.get_er2_cooldown_remaining()
+                cd_note = f" (ER-2 hồi chiêu {cd:.0f}s)" if cd > 0 else ""
+                self.last_action_note = f"Quét cổ cam P{angle}° tìm rác{cd_note}"
+
+        # PHA 2: ALIGN_BODY_TO_CAM
+        elif self.phase == FSMPhase.ALIGN_BODY_TO_CAM:
+            cam_deg = self.robot.cam_angle
+            if cam_deg < 78:
+                await self.robot.send_command("L")
+                await self.robot.send_command("C1")
+                self.last_action_note = f"Cổ cam lệch trái ({cam_deg}°) -> Xoay thân L & trả cam C1(90°)"
+            elif cam_deg > 102:
+                await self.robot.send_command("R")
+                await self.robot.send_command("C1")
+                self.last_action_note = f"Cổ cam lệch phải ({cam_deg}°) -> Xoay thân R & trả cam C1(90°)"
+            else:
+                await self.robot.send_command("C1")
+                self.last_action_note = "Thân xe đã thẳng hướng camera (90°)"
+            self.phase = FSMPhase.APPROACH_AND_GRAB
+
+        # PHA 3: APPROACH_AND_GRAB (Bám vùng giữa 35%-65% bằng YOLO, kẹp khi ymax >= 0.82)
+        elif self.phase == FSMPhase.APPROACH_AND_GRAB:
+            det = (
+                detection_override
+                if detection_override is not None
+                else await self.detect_trash_phase3_tracking(frame_bgr)
+            )
+            self.last_detection = det
+            if not det.get("found"):
+                self.lost_ticks += 1
+                await self.robot.send_command("S")
+                if self.lost_ticks >= 3:
+                    self.lost_ticks = 0
+                    self._er2_verified_current_target = False
+                    self.phase = FSMPhase.PAN_SCAN_TRASH
+                    self.last_action_note = "Mất dấu vật thể -> Quay lại quét PAN_SCAN_TRASH"
+                else:
+                    self.last_action_note = f"Tạm mất dấu ({self.lost_ticks}/3), giữ phanh chờ YOLO bắt lại"
+            else:
+                self.lost_ticks = 0
+                self.evidence_frame = frame_bgr.copy()
+                metrics = compute_box_metrics(det.get("box_2d") or [0, 0, 0, 0])
+                zone = classify_zone_35_65(metrics["x_center_norm"])
+                ymax_norm = metrics["ymax_norm"]
+
+                if zone == "LEFT":
+                    await self.robot.send_command("L")
+                    self.last_action_note = f"Lệch trái ({metrics['x_center_norm']:.0%} < 35%) -> Bẻ lái L"
+                elif zone == "RIGHT":
+                    await self.robot.send_command("R")
+                    self.last_action_note = f"Lệch phải ({metrics['x_center_norm']:.0%} > 65%) -> Bẻ lái R"
+                else:
+                    if ymax_norm >= self.GrabYmaxThreshold:
+                        self.is_grabbing_or_dropping = True
+                        try:
+                            await self.robot.send_command("S")
+                            grab_res = await self.robot.send_command("G")
+                        finally:
+                            self.is_grabbing_or_dropping = False
+                        self.carrying_trash = True
+                        self.er2_guidance_active = False
+                        self._er2_verified_current_target = False
+                        self.scan_idx = 0
+                        self.phase = FSMPhase.PAN_FIND_ZONE
+                        self.last_action_note = (
+                            f"Đạt tầm kẹp (ymax={ymax_norm:.2f} >= 0.82) -> {grab_res['reply']} -> Tìm ArUco ID=0"
+                        )
+                    else:
+                        await self.robot.send_command("F")
+                        self.last_action_note = (
+                            f"Bám giữa ({metrics['x_center_norm']:.0%}), tiến tới mục tiêu (ymax={ymax_norm:.2f}/0.82)"
+                        )
+
+        # PHA 4: PAN_FIND_ZONE (Tìm biển ArUco ID=0 cục bộ)
+        elif self.phase == FSMPhase.PAN_FIND_ZONE:
+            zone_det = (
+                detection_override
+                if detection_override is not None
+                else await self.detect_drop_zone(frame_bgr)
+            )
+            self.last_detection = zone_det
+            if zone_det.get("found"):
+                cam_deg = self.robot.cam_angle
+                if cam_deg < 78:
+                    await self.robot.send_command("L")
+                elif cam_deg > 102:
+                    await self.robot.send_command("R")
+                await self.robot.send_command("C1")
+                self.lost_ticks = 0
+                self.phase = FSMPhase.RETURN_AND_DROP
+                self.last_action_note = "Đã khóa trạm ArUco ID=0 -> Tiến về thả rác"
+            else:
+                angle = SCAN_ANGLES[self.scan_idx % len(SCAN_ANGLES)]
+                self.scan_idx += 1
+                await self.robot.send_command(f"P{angle}")
+                self.last_action_note = f"Đang xoay cam P{angle}° tìm mã ArUco ID=0"
+
+        # PHA 5: RETURN_AND_DROP
+        elif self.phase == FSMPhase.RETURN_AND_DROP:
+            zone_det = (
+                detection_override
+                if detection_override is not None
+                else await self.detect_drop_zone(frame_bgr)
+            )
+            self.last_detection = zone_det
+            if not zone_det.get("found"):
+                self.lost_ticks += 1
+                await self.robot.send_command("S")
+                if self.lost_ticks >= 3:
+                    self.lost_ticks = 0
+                    self.phase = FSMPhase.PAN_FIND_ZONE
+                    self.last_action_note = "Mất dấu trạm ArUco -> Quét lại PAN_FIND_ZONE"
+            else:
+                self.lost_ticks = 0
+                metrics = compute_box_metrics(zone_det.get("box_2d") or [0, 0, 0, 0])
+                zone = classify_zone_35_65(metrics["x_center_norm"])
+                ymax_norm = metrics["ymax_norm"]
+
+                if zone == "LEFT":
+                    await self.robot.send_command("L")
+                    self.last_action_note = "Căn trái về trạm ArUco (L)"
+                elif zone == "RIGHT":
+                    await self.robot.send_command("R")
+                    self.last_action_note = "Căn phải về trạm ArUco (R)"
+                else:
+                    if ymax_norm >= self.DropYmaxThreshold:
+                        self.is_grabbing_or_dropping = True
+                        try:
+                            await self.robot.send_command("S")
+                            drop_res = await self.robot.send_command("D")
+                        finally:
+                            self.is_grabbing_or_dropping = False
+                        self.carrying_trash = False
+                        self.er2_guidance_active = False
+                        snap = self.evidence_frame if self.evidence_frame is not None else frame_bgr
+                        drop_note = (
+                            self.locked_reason
+                            or f"Cycle #{self.cycles_completed + 1} ({drop_res['reply']})"
+                        )
+                        sync_res = await self.cloud_sync.push_collection_log(
+                            frame_bgr=snap,
+                            waste_type=self.locked_waste_type,
+                            confidence=self.locked_confidence,
+                            session_id=self.session_id,
+                            source=f"auto_{self.active_engine.lower()}",
+                            note=drop_note,
+                        )
+                        self.locked_reason = ""
+                        self.cycles_completed += 1
+                        if self.continuous and self.running:
+                            self.phase = FSMPhase.PAN_SCAN_TRASH
+                        else:
+                            self.phase = FSMPhase.IDLE
+                            self.running = False
+                        self.last_action_note = (
+                            f"Đã thả rác ({drop_res['reply']}) & đồng bộ Cloud: "
+                            f"{'OK' if sync_res.get('ok') else sync_res.get('error')}"
+                        )
+                    else:
+                        await self.robot.send_command("F")
+                        self.last_action_note = f"Đang tiến vào trạm thả rác (ymax={ymax_norm:.2f})"
+
+        await self._notify_state_change()
+        return self.get_state()
+
+    async def _run_loop(self) -> None:
+        try:
+            while self.running:
+                if self._frame_provider is not None:
+                    frame = self._frame_provider()
+                    await self.step_once(frame)
+                await asyncio.sleep(0.35 if self.active_engine in ("HYBRID", "OFFLINE_YOLO") else 0.55)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            self.last_action_note = f"Lỗi vòng lặp FSM: {exc}"
+            self.running = False
+            await self.robot.send_command("S")
+
+    async def _on_live_event(self, event: dict[str, Any]) -> None:
+        ev_type = event.get("type")
+        if ev_type == "live_text" and event.get("text"):
+            self.last_action_note = f"[LIVE] {event['text']}"
+        elif ev_type == "live_error":
+            err_msg = str(event.get("error", ""))
+            if "429" in err_msg or "quota" in err_msg.lower():
+                self.gemini.trigger_429_cooldown(25.0, reason=err_msg)
+            self.running = False
+            self.last_action_note = f"[LIVE ERROR] {err_msg}"
+            await self.robot.send_command("S")
+        elif ev_type == "live_stopped" and self.running:
+            self.running = False
+            self.phase = FSMPhase.IDLE
+        await self._notify_state_change()
+
+    async def start(
+        self,
+        frame_provider: Callable[[], np.ndarray],
+        continuous: bool = True,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        if self.running and (
+            (self._task and not self._task.done())
+            or (self.live_session and self.live_session.active)
+        ):
+            return self.get_state()
+
+        self._frame_provider = frame_provider
+        self.continuous = continuous
+        if session_id is not None:
+            self.session_id = session_id or None
+        self.running = True
+        self.phase = FSMPhase.PAN_SCAN_TRASH
+        self.scan_idx = 0
+        self.lost_ticks = 0
+        self.yolo_miss_streak = 0
+        self.is_grabbing_or_dropping = False
+        self.er2_guidance_active = False
+        self.last_hybrid_er2_trigger_ts = 0.0
+        self._er2_verified_current_target = False
+
+        if self.active_engine == "ER2_LIVE" and self.gemini.is_configured():
+            live_client, live_lease = await self.gemini.acquire_live_client()
+            if live_client is not None:
+                self.live_session = GeminiER2LiveSession(
+                    client=live_client,
+                    tool_executor=self.execute_live_tool,
+                    on_event=self._on_live_event,
+                )
+                key_note = f" [{live_lease.get('masked_key')}]" if live_lease.get("masked_key") else ""
+                self.last_action_note = f"Đang khởi động Gemini Robotics-ER 2 Live Session{key_note}..."
+                await self.live_session.start(
+                    frame_provider=frame_provider,
+                    user_prompt=self.user_prompt,
+                )
+                await self._notify_state_change()
+                return self.get_state()
+            self.active_engine = "HYBRID"
+            self.last_action_note = str(live_lease.get("error") or "Hết quota Live Pool -> tự lùi về HYBRID.")
+
+        self.last_action_note = f"Đã bật Tự hành 5 pha ({self.active_engine})"
+        self._task = asyncio.create_task(self._run_loop())
+        await self._notify_state_change()
+        return self.get_state()
+
+    async def stop(self) -> dict[str, Any]:
+        self.running = False
+        if self._er2_verify_task and not self._er2_verify_task.done():
+            self._er2_verify_task.cancel()
+        if self.live_session and self.live_session.active:
+            await self.live_session.stop()
+        if self._task and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+        self._task = None
+        self.phase = FSMPhase.IDLE
+        await self.robot.send_command("S")
+        self.last_action_note = "Đã dừng chế độ Tự hành / Live Session"
+        await self._notify_state_change()
+        return self.get_state()
+
+    async def emergency_stop(self) -> dict[str, Any]:
+        """Ngắt khẩn cấp ngay lập tức mọi tác vụ tự hành / Live Session và gửi lệnh phanh 'S'."""
+        self.running = False
+        if self._er2_verify_task and not self._er2_verify_task.done():
+            self._er2_verify_task.cancel()
+        if self.live_session and self.live_session.active:
+            await self.live_session.stop()
+        if self._task and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+        self._task = None
+        self.phase = FSMPhase.EMERGENCY_STOP
+        stop_entry = await self.robot.send_command("S")
+        self.last_action_note = "PHANH KHẨN CẤP (EMERGENCY STOP) — Đã gửi S!"
+        await self._notify_state_change()
+        return {
+            "ok": True,
+            "phase": self.phase.value,
+            "running": self.running,
+            "robot_reply": stop_entry["reply"],
+            "timestamp": time.time(),
+        }
+
+    def get_recent_er2_detection(self, ttl_sec: float | None = None) -> dict[str, Any] | None:
+        eff_ttl = ttl_sec if ttl_sec is not None else max(self.hybrid_er2_interval_sec + 1.0, 10.0)
+        if self.er2_detection and (time.time() - self.er2_detection_ts) <= eff_ttl:
+            return self.er2_detection
+        return None
+
+    def get_state(self) -> dict[str, Any]:
+        phase_idx = (
+            FIVE_PHASES_ORDER.index(self.phase.value) + 1
+            if self.phase.value in FIVE_PHASES_ORDER
+            else 0
+        )
+        live_state = (
+            self.live_session.get_state()
+            if self.live_session is not None
+            else {
+                "active": False,
+                "status": "IDLE",
+                "model": LIVE_MODEL,
+                "frames_sent": 0,
+                "tool_calls_count": 0,
+                "last_model_text": "",
+                "last_error": None,
+                "started_at": None,
+                "recent_events": [],
+            }
+        )
+        return {
+            "running": self.running,
+            "active_engine": self.active_engine,
+            "hybrid_er2_interval_sec": self.hybrid_er2_interval_sec,
+            "hybrid_er2_next_in_sec": self.get_hybrid_er2_next_in_sec(),
+            "hybrid_er2_in_flight": self.is_er2_periodic_in_flight(),
+            "er2_guidance_active": self.er2_guidance_active,
+            "is_grabbing_or_dropping": self.is_grabbing_or_dropping,
+            "phase": self.phase.value,
+            "phase_index": phase_idx,
+            "phases_order": FIVE_PHASES_ORDER,
+            "carrying_trash": self.carrying_trash,
+            "cycles_completed": self.cycles_completed,
+            "user_prompt": self.user_prompt,
+            "session_id": self.session_id,
+            "last_action_note": self.last_action_note,
+            "last_detection": self.last_detection,
+            "yolo_detection": self.yolo_detection,
+            "er2_detection": self.get_recent_er2_detection(),
+            "last_cloud_sync": self.cloud_sync.last_sync,
+            "live_session": live_state,
+        }

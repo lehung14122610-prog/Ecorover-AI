@@ -1,0 +1,39 @@
+# Bảo mật & Khóa bí mật (TUYỆT ĐỐI KHÔNG COMMIT)
+*firebase-adminsdk*.json
+*service-account*.json
+ecorover-ai-firebase-adminsdk-fbsvc-97ccc56a8a.json
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+.quota_state.json
+*.pem
+*.key
+
+# Tài liệu hướng dẫn nội bộ & Quy tắc Agent (KHÔNG ĐẨY LÊN GITHUB)
+AGENTS.md
+Agents.md
+Rules.md
+/*.pdf
+
+# Thư mục phụ thuộc & Build
+node_modules/
+.wrangler/
+.netlify/
+dist/
+build/
+
+# Môi trường Python (cho backend_ai sau này)
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+*.pyc
+*.pt
+*_openvino_model/
+backend_ai/models/*_openvino_model/
+
+# Hệ điều hành & IDE
+.DS_Store
+Thumbs.db
+*.log

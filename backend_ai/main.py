@@ -1,0 +1,860 @@
+"""
+EcoRover AI — Máy chủ FastAPI Backend AI (Cổng 8000) — Mặc định HYBRID
+- Chạy nền liên tục YOLOv8n + ArUco ID=0 để vẽ khung bám XANH LÁ mượt + khung mờ các vật thể phụ.
+- Chạy song song chọn lọc Gemini ER-2 (vẽ khung CYAN) kèm cơ chế hồi chiêu 25s khi dính 429.
+- Nếu YOLO lỗi nạp model/DLL thì hiện cảnh báo đỏ rõ ràng ngay trên HUD `/video_feed` và `/api/status`.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+from contextlib import asynccontextmanager
+import math
+import os
+from pathlib import Path
+import threading
+import time
+from typing import Any
+
+import cv2
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+import numpy as np
+from pydantic import BaseModel
+
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+
+from autonomous_fsm import AutonomousFSM, FSMPhase
+from cloud_sync import CloudSyncClient
+from gemini_er2 import GeminiER2Engine
+from generate_aruco import generate_aruco_marker_png
+from robot_client import RobotClient
+from vision_local import LocalVisionEngine, box_iou_1000, detect_aruco_zone
+
+
+class CameraStream:
+    """Quản lý đọc Webcam laptop (VIDEO_SOURCE=0) hoặc tự sinh khung hình giả lập 640x480."""
+
+    def __init__(self, source: str | int = "0") -> None:
+        self.raw_source = str(source).strip()
+        self.cap: cv2.VideoCapture | None = None
+        self.using_synthetic: bool = False
+        self.lock = threading.Lock()
+        self.latest_frame: np.ndarray | None = None
+        self.running = False
+        self._thread: threading.Thread | None = None
+        self._tick = 0
+        self._aruco_patch: np.ndarray | None = None
+
+    def _prepare_aruco_patch(self) -> np.ndarray:
+        if self._aruco_patch is None:
+            aruco_file = BASE_DIR / "assets" / "aruco_zone_id0.png"
+            if not aruco_file.exists():
+                generate_aruco_marker_png(aruco_file)
+            img = cv2.imread(str(aruco_file))
+            self._aruco_patch = cv2.resize(img, (120, 120), interpolation=cv2.INTER_AREA)
+        return self._aruco_patch
+
+    def generate_synthetic_frame(self, cam_angle: int = 90, show_aruco: bool = False) -> np.ndarray:
+        """Tạo frame mô phỏng 640x480 mượt khi máy tính không cắm webcam hoặc camera bận."""
+        self._tick += 1
+        h, w = 480, 640
+        frame = np.zeros((h, w, 3), dtype=np.uint8)
+
+        frame[:210, :] = (28, 22, 8)
+        frame[210:, :] = (20, 34, 10)
+
+        pan_px = int((90 - cam_angle) * 2.2)
+        for i in range(-6, 7):
+            x_top = w // 2 + i * 32 + (pan_px % 32)
+            x_bot = w // 2 + i * 96 + (pan_px % 96)
+            cv2.line(frame, (x_top, 210), (x_bot, h), (65, 90, 30), 1)
+
+        if show_aruco:
+            patch = self._prepare_aruco_patch()
+            ax = max(20, min(w - 140, w // 2 - 60 + int(math.sin(self._tick * 0.05) * 25) + pan_px // 2))
+            ay = 225
+            frame[ay : ay + 120, ax : ax + 120] = patch
+        else:
+            bx = max(60, min(w - 60, int(w * 0.5 + math.sin(self._tick * 0.04) * 26 + pan_px * 0.6)))
+            by = 320
+            cv2.rectangle(frame, (bx - 22, by - 52), (bx + 22, by + 44), (210, 165, 45), -1)
+            cv2.rectangle(frame, (bx - 22, by - 14), (bx + 22, by + 12), (110, 200, 50), -1)
+            cv2.rectangle(frame, (bx - 9, by - 64), (bx + 9, by - 52), (235, 110, 20), -1)
+
+        cv2.putText(
+            frame,
+            "SYNTHETIC FALLBACK STREAM (NO WEBCAM)",
+            (14, h - 14),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.46,
+            (160, 230, 190),
+            1,
+            cv2.LINE_AA,
+        )
+        return frame
+
+    def start(self) -> None:
+        if self.running:
+            return
+        self.running = True
+        if os.getenv("ECOROVER_FORCE_SYNTHETIC_CAM", "0") == "1":
+            self.using_synthetic = True
+            return
+        self._thread = threading.Thread(target=self._capture_worker, daemon=True)
+        self._thread.start()
+
+    def _open_capture(self) -> cv2.VideoCapture | None:
+        src: int | str = int(self.raw_source) if self.raw_source.isdigit() else self.raw_source
+        if isinstance(src, int) and os.name == "nt":
+            cap = cv2.VideoCapture(src, cv2.CAP_DSHOW)
+            if cap.isOpened():
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                return cap
+            cap.release()
+        cap = cv2.VideoCapture(src)
+        if cap.isOpened():
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            return cap
+        cap.release()
+        return None
+
+    def _capture_worker(self) -> None:
+        cap = self._open_capture()
+        if cap is None:
+            self.using_synthetic = True
+            return
+        self.cap = cap
+        fail_streak = 0
+        while self.running:
+            ok, frame = cap.read()
+            if ok and frame is not None and frame.size > 0:
+                fail_streak = 0
+                self.using_synthetic = False
+                if frame.shape[1] != 640 or frame.shape[0] != 480:
+                    frame = cv2.resize(frame, (640, 480), interpolation=cv2.INTER_AREA)
+                with self.lock:
+                    self.latest_frame = frame
+            else:
+                fail_streak += 1
+                if fail_streak >= 8:
+                    self.using_synthetic = True
+                time.sleep(0.05)
+            time.sleep(0.025)
+
+    def get_frame(self, cam_angle: int = 90, show_aruco: bool = False) -> np.ndarray:
+        with self.lock:
+            if not self.using_synthetic and self.latest_frame is not None:
+                return self.latest_frame.copy()
+        self.using_synthetic = True
+        return self.generate_synthetic_frame(cam_angle=cam_angle, show_aruco=show_aruco)
+
+    def stop(self) -> None:
+        self.running = False
+        if self.cap is not None:
+            try:
+                self.cap.release()
+            except Exception:
+                pass
+            self.cap = None
+
+
+def draw_hud_overlay(
+    frame_bgr: np.ndarray,
+    fsm: AutonomousFSM,
+    robot: RobotClient,
+    gemini: GeminiER2Engine,
+    vision: LocalVisionEngine,
+) -> np.ndarray:
+    """
+    Vẽ HUD trực quan cho chế độ HYBRID / YOLO / ER-2:
+    - Cảnh báo đỏ rõ ràng nếu YOLO gặp lỗi nạp model/DLL.
+    - Khung mờ các vật thể phụ YOLO nhìn thấy (ambient_boxes) để người dùng dễ căn webcam.
+    - Khung XANH LÁ cho mục tiêu rác YOLO, khung VÀNG TÍM cho biển ArUco ID=0, khung CYAN cho xác nhận ER-2.
+    - Hiển thị đồng thời YOLO FPS & đếm ngược hồi chiêu ER-2 (nếu dính 429).
+    """
+    canvas = frame_bgr.copy()
+    h, w = canvas.shape[:2]
+
+    x35 = int(w * 0.35)
+    x65 = int(w * 0.65)
+    y_grab = int(h * 0.82)
+
+    # Vạch gióng dọc hành lang giữa 35% - 65%
+    for y in range(36, h - 46, 16):
+        cv2.line(canvas, (x35, y), (x35, min(y + 9, h - 46)), (140, 210, 60), 2)
+        cv2.line(canvas, (x65, y), (x65, min(y + 9, h - 46)), (140, 210, 60), 2)
+
+    cv2.line(canvas, (x35, y_grab), (x65, y_grab), (80, 190, 255), 1, cv2.LINE_AA)
+    cv2.putText(
+        canvas,
+        "GRAB y>=0.82",
+        (x35 + 6, y_grab - 5),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.4,
+        (80, 205, 255),
+        1,
+        cv2.LINE_AA,
+    )
+
+    cx, cy = w // 2, h // 2
+    cv2.line(canvas, (cx - 10, cy), (cx + 10, cy), (190, 240, 80), 1)
+    cv2.line(canvas, (cx, cy - 10), (cx, cy + 10), (190, 240, 80), 1)
+
+    # Xác định DUY NHẤT 1 khung mục tiêu rác sống động (TUYỆT ĐỐI KHÔNG chồng 2 khung hoặc để khung tĩnh trên khoảng không!)
+    primary_box: list[int] | None = None
+    yolo_det = fsm.yolo_detection
+    er2_recent = fsm.get_recent_er2_detection()
+
+    # 1. Vẽ khung mờ các vật thể phụ YOLO (chỉ vẽ vật KHÔNG chồng lên khung mục tiêu chính)
+    if vision.show_ambient_boxes and vision.last_ambient_boxes:
+        active_b = (yolo_det.get("box_2d") if (yolo_det and yolo_det.get("found")) else None)
+        ambient_layer = canvas.copy()
+        for amb in vision.last_ambient_boxes:
+            if amb.get("is_target"):
+                continue
+            b = amb.get("box_2d") or [0, 0, 0, 0]
+            if len(b) != 4:
+                continue
+            if active_b and box_iou_1000(b, active_b) > 0.30:
+                continue
+            p1 = (int(b[1] / 1000 * w), int(b[0] / 1000 * h))
+            p2 = (int(b[3] / 1000 * w), int(b[2] / 1000 * h))
+            cv2.rectangle(ambient_layer, p1, p2, (165, 165, 130), 1)
+            lbl = f"{amb.get('coco_name', 'obj')} {int(float(amb.get('confidence', 0))*100)}%"
+            cv2.putText(
+                ambient_layer,
+                lbl,
+                (p1[0] + 3, max(46, p1[1] - 4)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.38,
+                (190, 195, 165),
+                1,
+                cv2.LINE_AA,
+            )
+        cv2.addWeighted(ambient_layer, 0.55, canvas, 0.45, 0, canvas)
+
+    # 2. Chế độ HYBRID / OFFLINE_YOLO: CHỈ vẽ duy nhất 1 khung đang bám thực tế ([OV-640] hoặc [ER2-TRACK]),
+    #    KHÔNG BAO GIỜ vẽ thêm khung tĩnh [ER-2] đè lên hay để lơ lửng trên khoảng không!
+    if yolo_det and yolo_det.get("found") and fsm.active_engine in ("HYBRID", "OFFLINE_YOLO"):
+        b = yolo_det.get("box_2d") or [0, 0, 0, 0]
+        if len(b) == 4 and any(b):
+            primary_box = b
+            p1 = (int(b[1] / 1000 * w), int(b[0] / 1000 * h))
+            p2 = (int(b[3] / 1000 * w), int(b[2] / 1000 * h))
+            is_er2_track = bool(yolo_det.get("er2_tracked"))
+            is_ov_track = bool(yolo_det.get("coasting") and not is_er2_track)
+            box_color = (245, 225, 35) if is_er2_track else ((130, 235, 110) if is_ov_track else (75, 235, 95))
+            cv2.rectangle(canvas, p1, p2, box_color, 2)
+            conf_pct = int(round(float(yolo_det.get("confidence") or 0.0) * 100))
+            coco_raw = yolo_det.get("coco_label") or yolo_det.get("target_type", "trash")
+            if is_er2_track:
+                sc = float(yolo_det.get("track_scale") or 1.0)
+                match_pct = int(round(float(yolo_det.get("match_score") or 0.0) * 100))
+                tag = f"[ER2-TRACK {match_pct}% {sc:.2f}x] {yolo_det.get('target_type', 'trash')} -> {yolo_det.get('suggested_action', '')}"
+            elif is_ov_track:
+                sc = float(yolo_det.get("track_scale") or 1.0)
+                match_pct = int(round(float(yolo_det.get("match_score") or 0.0) * 100))
+                tag = f"[OV-TRACK {match_pct}% {sc:.2f}x] {coco_raw} -> {yolo_det.get('suggested_action', '')}"
+            else:
+                er2_ok_tag = " | ER2 OK" if (fsm.active_engine == "HYBRID" and er2_recent and er2_recent.get("found")) else ""
+                tag = f"[OV-640] {coco_raw} {conf_pct}%{er2_ok_tag} -> {yolo_det.get('suggested_action', '')}"
+            (tw, _), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.41, 1)
+            cv2.rectangle(canvas, (p1[0], max(32, p1[1] - 19)), (min(w, p1[0] + tw + 10), max(32, p1[1])), box_color, -1)
+            cv2.putText(
+                canvas,
+                tag,
+                (p1[0] + 4, max(45, p1[1] - 5)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.41,
+                (8, 22, 12),
+                1,
+                cv2.LINE_AA,
+            )
+
+    # 3. Khung CYAN tĩnh [ER-2]: CHỈ vẽ ở chế độ thuần ER2_SNAPSHOT / ER2_LIVE (khi không có bộ bám cục bộ)
+    #    và giới hạn 3.0s để không bao giờ đứng yên lâu trên khoảng không!
+    if (
+        primary_box is None
+        and fsm.active_engine in ("ER2_SNAPSHOT", "ER2_LIVE")
+    ):
+        er2_det = fsm.get_recent_er2_detection(ttl_sec=3.0)
+        if er2_det and er2_det.get("found"):
+            b = er2_det.get("box_2d") or [0, 0, 0, 0]
+            if len(b) == 4 and any(b):
+                p1 = (int(b[1] / 1000 * w), int(b[0] / 1000 * h))
+                p2 = (int(b[3] / 1000 * w), int(b[2] / 1000 * h))
+                cyan = (245, 225, 35)
+                cv2.rectangle(canvas, p1, p2, cyan, 2)
+                conf_pct = int(round(float(er2_det.get("confidence") or 0.0) * 100))
+                tag = f"[ER-2] {er2_det.get('target_type', 'trash')} {conf_pct}%"
+                (tw, _), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
+                cv2.rectangle(canvas, (p1[0], max(32, p1[1] - 19)), (min(w, p1[0] + tw + 10), max(32, p1[1])), cyan, -1)
+                cv2.putText(
+                    canvas,
+                    tag,
+                    (p1[0] + 4, max(45, p1[1] - 5)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.42,
+                    (12, 18, 20),
+                    1,
+                    cv2.LINE_AA,
+                )
+
+    # 4. Vẽ khung ArUco ID=0 nếu xuất hiện trong khung hình
+    aruco_det = fsm.aruco_detection
+    if aruco_det and aruco_det.get("found"):
+        b = aruco_det.get("box_2d") or [0, 0, 0, 0]
+        if len(b) == 4:
+            p1 = (int(b[1] / 1000 * w), int(b[0] / 1000 * h))
+            p2 = (int(b[3] / 1000 * w), int(b[2] / 1000 * h))
+            gold = (45, 200, 255)
+            cv2.rectangle(canvas, p1, p2, gold, 2)
+            cv2.putText(
+                canvas,
+                f"[ARUCO ID:0] -> {aruco_det.get('suggested_action', 'F')}",
+                (p1[0], max(46, p1[1] - 6)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.44,
+                gold,
+                2,
+                cv2.LINE_AA,
+            )
+
+    # 5. Thanh trạng thái trên/dưới (kèm dòng debug raw_top ở góc dưới HUD)
+    overlay = canvas.copy()
+    cv2.rectangle(overlay, (0, 0), (w, 32), (14, 18, 10), -1)
+    cv2.rectangle(overlay, (0, h - 44), (w, h), (14, 18, 10), -1)
+    cv2.addWeighted(overlay, 0.80, canvas, 0.20, 0, canvas)
+
+    cd_429 = gemini.get_er2_cooldown_remaining()
+    if cd_429 > 0:
+        er2_txt = f"ER2:COOLDOWN {cd_429:.0f}s"
+    elif fsm.active_engine == "HYBRID" and fsm.is_er2_periodic_in_flight():
+        er2_txt = "ER2:SCANNING..."
+    elif fsm.active_engine == "HYBRID" and (fsm.running or (time.time() - _last_mjpeg_ts) <= 3.5):
+        next_in = fsm.get_hybrid_er2_next_in_sec()
+        er2_txt = f"ER2:{fsm.hybrid_er2_interval_sec:.0f}s(next {next_in:.0f}s)"
+    else:
+        er2_txt = f"ER2:READY({gemini.calls_used}/{gemini.max_calls})"
+    dev_short = "iGPU" if vision.device != "cpu" else "CPU"
+    yolo_txt = (
+        f"OV-{dev_short}:{vision.yolo_fps:.0f}fps"
+        if vision.yolo_status == "READY"
+        else f"OV-{dev_short}:{vision.yolo_status}"
+    )
+
+    top_text = f"{fsm.active_engine} | {yolo_txt} | {er2_txt} | FSM:{fsm.phase.value}"
+    top_color = (90, 195, 255) if cd_429 > 0 else (165, 245, 200)
+    cv2.putText(canvas, top_text, (8, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.41, top_color, 1, cv2.LINE_AA)
+
+    raw_line = f"{vision.last_raw_top}  (conf>=15% @ {vision.imgsz}px)"[:86]
+    cv2.putText(canvas, raw_line, (8, h - 26), cv2.FONT_HERSHEY_SIMPLEX, 0.41, (135, 240, 215), 1, cv2.LINE_AA)
+
+    bot_text = f"UART TX:{robot.last_cmd} -> {robot.last_reply} | CAM:{robot.cam_angle}deg | ZONE 35%-65%"
+    cv2.putText(canvas, bot_text, (8, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (235, 225, 140), 1, cv2.LINE_AA)
+
+    # 6. Cảnh báo đỏ nổi bật nếu OpenVINO YOLO gặp lỗi nạp/export model (KHÔNG nuốt lỗi im lặng)
+    if vision.yolo_status == "ERROR" and vision.yolo_error:
+        cv2.rectangle(canvas, (0, 32), (w, 60), (25, 25, 190), -1)
+        err_short = f"OPENVINO ERROR: {vision.yolo_error}"[:78]
+        cv2.putText(
+            canvas,
+            err_short,
+            (10, 51),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.44,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+
+    return canvas
+
+
+class TelemetryHub:
+    def __init__(self) -> None:
+        self.clients: set[WebSocket] = set()
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        self.clients.add(ws)
+
+    def disconnect(self, ws: WebSocket) -> None:
+        self.clients.discard(ws)
+
+    async def broadcast(self, payload: dict[str, Any]) -> None:
+        if not self.clients:
+            return
+        stale: list[WebSocket] = []
+        for ws in list(self.clients):
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                stale.append(ws)
+        for ws in stale:
+            self.clients.discard(ws)
+
+
+# Khởi tạo các thành phần lõi (mặc định HYBRID)
+camera_stream = CameraStream(os.getenv("VIDEO_SOURCE", "0"))
+robot_client = RobotClient()
+gemini_engine = GeminiER2Engine()
+local_vision = LocalVisionEngine()
+cloud_sync = CloudSyncClient()
+ws_hub = TelemetryHub()
+
+_bg_vision_stop = threading.Event()
+_bg_vision_thread: threading.Thread | None = None
+_hybrid_preview_task: asyncio.Task | None = None
+_last_mjpeg_ts: float = 0.0
+
+
+def get_current_raw_frame() -> np.ndarray:
+    want_aruco = fsm_controller.phase in (FSMPhase.PAN_FIND_ZONE, FSMPhase.RETURN_AND_DROP)
+    return camera_stream.get_frame(cam_angle=robot_client.cam_angle, show_aruco=want_aruco)
+
+
+def _background_offline_vision_loop() -> None:
+    """
+    Luồng Offline YOLO + ArUco chạy nền liên tục:
+    - Khởi động nạp thật `yolov8n.pt` ngay khi bật server để biết rõ `yolo_status` = READY hay ERROR.
+    - Cập nhật khung bám màu xanh lá mượt cho cả `/video_feed` lẫn `/ws/telemetry` ngay cả khi chưa bật Auto-Hunt.
+    """
+    local_vision.warmup()
+    while not _bg_vision_stop.is_set():
+        try:
+            if fsm_controller.active_engine in ("HYBRID", "OFFLINE_YOLO") and not fsm_controller.running:
+                raw = get_current_raw_frame()
+                yolo_det = local_vision.detect_trash_yolo(raw)
+                aruco_det = detect_aruco_zone(raw, target_id=0)
+                fsm_controller.update_continuous_offline_vision(yolo_det, aruco_det)
+        except Exception:
+            pass
+        _bg_vision_stop.wait(0.025)
+
+
+def build_status_payload() -> dict[str, Any]:
+    vis_health = local_vision.get_health()
+    return {
+        "ok": True,
+        "service": "ecorover-backend-ai",
+        "timestamp": time.time(),
+        "yolo_status": vis_health["yolo_status"],
+        "yolo_model_name": vis_health["yolo_model_name"],
+        "yolo_fps": vis_health["yolo_fps"],
+        "yolo_error": vis_health["yolo_error"],
+        "raw_top": vis_health["raw_top"],
+        "robot": robot_client.get_state(),
+        "fsm": fsm_controller.get_state(),
+        "ai_quota": gemini_engine.get_quota_state(),
+        "camera": {
+            "source": camera_stream.raw_source,
+            "using_synthetic": camera_stream.using_synthetic,
+        },
+        "local_vision": vis_health,
+        "ai_events": fsm_controller.get_ai_events(50),
+    }
+
+
+async def broadcast_current_status() -> None:
+    await ws_hub.broadcast(build_status_payload())
+
+
+fsm_controller = AutonomousFSM(
+    robot=robot_client,
+    gemini_engine=gemini_engine,
+    local_vision=local_vision,
+    cloud_sync=cloud_sync,
+    default_engine=os.getenv("DEFAULT_AI_ENGINE", "HYBRID"),
+    hybrid_er2_interval_sec=float(os.getenv("HYBRID_ER2_INTERVAL_SEC", "10.0")),
+    on_state_change=broadcast_current_status,
+)
+fsm_controller._frame_provider = get_current_raw_frame
+
+
+async def _hybrid_preview_er2_scheduler() -> None:
+    """
+    Khi người dùng đang mở trực tiếp tab `Backend AI (:8000)` (`/video_feed`) ở chế độ HYBRID
+    (ngay cả khi chưa bấm Tự hành 5 pha), tự động kích hoạt luồng ER-2 định kỳ 10s bất đồng bộ
+    để dễ kiểm tra cả OpenVINO lẫn ER-2 ngay trên Terminal Thị giác. Tự ngưng khi đóng tab!
+    """
+    try:
+        while True:
+            await asyncio.sleep(0.5)
+            if (
+                fsm_controller.active_engine == "HYBRID"
+                and not fsm_controller.running
+                and (time.time() - _last_mjpeg_ts) <= 3.0
+                and local_vision.yolo_status == "READY"
+            ):
+                raw = get_current_raw_frame()
+                fsm_controller.maybe_trigger_periodic_er2(raw, active_det=fsm_controller.yolo_detection)
+    except asyncio.CancelledError:
+        pass
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global _bg_vision_thread, _hybrid_preview_task
+    generate_aruco_marker_png()
+    await gemini_engine.sync_quota_from_worker()
+    camera_stream.start()
+    _bg_vision_stop.clear()
+    _bg_vision_thread = threading.Thread(target=_background_offline_vision_loop, daemon=True)
+    _bg_vision_thread.start()
+    _hybrid_preview_task = asyncio.create_task(_hybrid_preview_er2_scheduler())
+    yield
+    if _hybrid_preview_task and not _hybrid_preview_task.done():
+        _hybrid_preview_task.cancel()
+        try:
+            await _hybrid_preview_task
+        except asyncio.CancelledError:
+            pass
+    _bg_vision_stop.set()
+    await fsm_controller.stop()
+    camera_stream.stop()
+
+
+app = FastAPI(
+    title="EcoRover AI — Hybrid Vision & Autonomous Controller",
+    version="2.1.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class CmdRequest(BaseModel):
+    cmd: str
+    mode: str | None = None
+    esp32_ip: str | None = None
+
+
+class AutoHuntRequest(BaseModel):
+    enable: bool = True
+    continuous: bool = True
+    engine: str | None = None
+    prompt: str | None = None
+    session_id: str | None = None
+
+
+class PromptRequest(BaseModel):
+    prompt: str = ""
+
+
+class EngineRequest(BaseModel):
+    engine: str
+    reset_quota: bool = False
+
+
+class VisionOptionsRequest(BaseModel):
+    conf_threshold: float | None = None
+    include_fuzzy_containers: bool | None = None
+    show_ambient_boxes: bool | None = None
+
+
+class SingleFrameTestRequest(BaseModel):
+    engine: str | None = None
+    prompt: str | None = None
+    task_mode: str = "trash"
+
+
+@app.get("/api/status")
+async def api_status() -> dict[str, Any]:
+    return build_status_payload()
+
+
+@app.post("/api/ai-events/clear")
+async def api_clear_ai_events() -> dict[str, Any]:
+    fsm_controller.clear_ai_events()
+    await broadcast_current_status()
+    return {"ok": True, "ai_events": fsm_controller.get_ai_events(50)}
+
+
+@app.post("/api/cmd")
+async def api_send_cmd(req: CmdRequest) -> dict[str, Any]:
+    if req.mode:
+        robot_client.set_mode(req.mode, req.esp32_ip)
+    try:
+        entry = await robot_client.send_command(req.cmd)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await broadcast_current_status()
+    return {"ok": True, "entry": entry, "robot": robot_client.get_state()}
+
+
+@app.post("/api/engine")
+async def api_set_engine(req: EngineRequest) -> dict[str, Any]:
+    if req.reset_quota:
+        gemini_engine.reset_quota()
+    try:
+        res = fsm_controller.set_engine(req.engine)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await broadcast_current_status()
+    return {
+        **res,
+        "ai_quota": gemini_engine.get_quota_state(),
+        "local_vision": local_vision.get_health(),
+    }
+
+
+@app.post("/api/vision-options")
+async def api_vision_options(req: VisionOptionsRequest) -> dict[str, Any]:
+    health = local_vision.set_options(
+        conf_threshold=req.conf_threshold,
+        include_fuzzy_containers=req.include_fuzzy_containers,
+        show_ambient_boxes=req.show_ambient_boxes,
+    )
+    await broadcast_current_status()
+    return {"ok": True, "local_vision": health}
+
+
+@app.post("/api/prompt")
+async def api_set_prompt(req: PromptRequest) -> dict[str, Any]:
+    res = await fsm_controller.send_prompt_live_aware(req.prompt)
+    await broadcast_current_status()
+    return {"ok": True, **res}
+
+
+@app.post("/api/live-session/start")
+async def api_live_session_start(req: AutoHuntRequest | None = None) -> dict[str, Any]:
+    req = req or AutoHuntRequest(enable=True, engine="ER2_LIVE")
+    eng_res = fsm_controller.set_engine("ER2_LIVE")
+    if not eng_res.get("ok"):
+        raise HTTPException(status_code=400, detail=eng_res.get("notice", "ER2_LIVE unavailable"))
+    if req.prompt is not None:
+        fsm_controller.set_prompt(req.prompt)
+    state = await fsm_controller.start(
+        frame_provider=get_current_raw_frame,
+        continuous=req.continuous,
+        session_id=req.session_id,
+    )
+    await broadcast_current_status()
+    return {"ok": True, "fsm": state, "live_session": state.get("live_session")}
+
+
+@app.post("/api/live-session/stop")
+async def api_live_session_stop() -> dict[str, Any]:
+    state = await fsm_controller.stop()
+    await broadcast_current_status()
+    return {"ok": True, "fsm": state, "live_session": state.get("live_session")}
+
+
+@app.post("/api/auto-hunt")
+async def api_auto_hunt(req: AutoHuntRequest) -> dict[str, Any]:
+    engine_notice = None
+    if req.engine:
+        try:
+            eng_res = fsm_controller.set_engine(req.engine)
+            if not eng_res.get("ok"):
+                engine_notice = eng_res.get("notice")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if req.prompt is not None:
+        fsm_controller.set_prompt(req.prompt)
+
+    if req.enable:
+        state = await fsm_controller.start(
+            frame_provider=get_current_raw_frame,
+            continuous=req.continuous,
+            session_id=req.session_id,
+        )
+    else:
+        state = await fsm_controller.stop()
+
+    await broadcast_current_status()
+    return {"ok": True, "fsm": state, "engine_notice": engine_notice}
+
+
+@app.post("/api/emergency-stop")
+async def api_emergency_stop() -> dict[str, Any]:
+    res = await fsm_controller.emergency_stop()
+    await broadcast_current_status()
+    return res
+
+
+@app.post("/api/test-single-frame")
+async def api_test_single_frame(req: SingleFrameTestRequest | None = None) -> dict[str, Any]:
+    req = req or SingleFrameTestRequest()
+    chosen_engine = (req.engine or fsm_controller.active_engine).strip().upper()
+    prompt_text = req.prompt if req.prompt is not None else fsm_controller.user_prompt
+    frame = get_current_raw_frame()
+
+    live_notice = None
+    if chosen_engine == "ER2_LIVE":
+        live_check = gemini_engine.check_live_availability()
+        if not live_check["ok"]:
+            live_notice = live_check["notice"]
+            chosen_engine = "HYBRID"
+
+    if req.task_mode == "zone":
+        detection = detect_aruco_zone(frame, target_id=0)
+        fsm_controller.aruco_detection = detection
+    elif chosen_engine == "OFFLINE_YOLO":
+        detection = await asyncio.to_thread(local_vision.detect_trash_yolo, frame)
+        fsm_controller.yolo_detection = detection
+        aruco_check = detect_aruco_zone(frame, target_id=0)
+        fsm_controller.aruco_detection = aruco_check
+        if not detection.get("found") and aruco_check.get("found"):
+            detection = aruco_check
+    elif chosen_engine == "HYBRID":
+        # Chạy song song cả Offline YOLO (khung xanh lá) lẫn Online ER-2 (khung cyan, nếu không hồi chiêu 429)
+        yolo_det = await asyncio.to_thread(local_vision.detect_trash_yolo, frame)
+        aruco_det = detect_aruco_zone(frame, target_id=0)
+        fsm_controller.yolo_detection = yolo_det
+        fsm_controller.aruco_detection = aruco_det
+
+        er2_det = None
+        if gemini_engine.is_configured() and gemini_engine.get_er2_cooldown_remaining() <= 0:
+            fsm_controller.record_ai_event("ER2", "▶ Soi thử 1 khung hình (HYBRID — gọi Gemini ER-2)...", "warn")
+            er2_det = await gemini_engine.analyze_snapshot(
+                frame_bgr=frame,
+                task_mode=req.task_mode,
+                user_prompt=prompt_text,
+                wait_for_rate_limit=False,
+            )
+            if er2_det.get("ok") and not er2_det.get("throttled"):
+                fsm_controller.er2_detection = er2_det
+                fsm_controller.er2_detection_ts = time.time()
+                if er2_det.get("found"):
+                    track_ttl = max(fsm_controller.hybrid_er2_interval_sec + 1.5, 11.5)
+                    if not (yolo_det.get("found") and not yolo_det.get("er2_tracked")):
+                        live_now = get_current_raw_frame()
+                        seeded_ok = local_vision.tracker.seed_from_er2(
+                            er2_det,
+                            frame_bgr=frame,
+                            live_frame_bgr=live_now,
+                            ttl_sec=track_ttl,
+                        )
+                        fsm_controller.er2_guidance_active = seeded_ok
+                    fsm_controller.record_ai_event(
+                        "ER2",
+                        f"✓ Soi thử ER-2: {er2_det.get('target_type')} ({float(er2_det.get('confidence', 0)):.0%}) -> Bám thích ứng {track_ttl:.0f}s",
+                        "ok",
+                    )
+                else:
+                    fsm_controller.record_ai_event(
+                        "ER2",
+                        f"• Soi thử ER-2: Không thấy rác ({er2_det.get('reason', '')})",
+                        "info",
+                    )
+
+        if er2_det and er2_det.get("ok") and er2_det.get("found"):
+            detection = {
+                **er2_det,
+                "hybrid_yolo_found": yolo_det.get("found", False),
+                "reason": f"[HYBRID] YOLO={'Thấy' if yolo_det.get('found') else 'Quét'} | ER-2: {er2_det.get('reason', '')}",
+            }
+        elif yolo_det.get("found"):
+            cd = gemini_engine.get_er2_cooldown_remaining()
+            cd_msg = f" (ER-2 hồi chiêu {cd:.0f}s)" if cd > 0 else ""
+            detection = {**yolo_det, "reason": f"[HYBRID • YOLO]{cd_msg} {yolo_det.get('reason', '')}"}
+        elif aruco_det.get("found"):
+            detection = aruco_det
+        else:
+            detection = er2_det if (er2_det and er2_det.get("ok")) else yolo_det
+    else:
+        detection = await gemini_engine.analyze_snapshot(
+            frame_bgr=frame,
+            task_mode=req.task_mode,
+            user_prompt=prompt_text,
+            wait_for_rate_limit=True,
+        )
+        if detection.get("ok"):
+            fsm_controller.er2_detection = detection
+            fsm_controller.er2_detection_ts = time.time()
+
+    fsm_controller.last_detection = detection
+    annotated = draw_hud_overlay(frame, fsm_controller, robot_client, gemini_engine, local_vision)
+    small = cv2.resize(annotated, (320, 240), interpolation=cv2.INTER_AREA)
+    ok_enc, buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+    preview_b64 = (
+        "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii") if ok_enc else ""
+    )
+
+    await broadcast_current_status()
+    return {
+        "ok": bool(detection.get("ok", True)) or bool(fsm_controller.yolo_detection and fsm_controller.yolo_detection.get("ok")),
+        "engine_used": chosen_engine,
+        "live_notice": live_notice,
+        "using_synthetic_camera": camera_stream.using_synthetic,
+        "detection": detection,
+        "local_vision": local_vision.get_health(),
+        "ai_quota": gemini_engine.get_quota_state(),
+        "preview_base64": preview_b64,
+    }
+
+
+def _mjpeg_generator():
+    global _last_mjpeg_ts
+    while True:
+        _last_mjpeg_ts = time.time()
+        raw = get_current_raw_frame()
+        hud = draw_hud_overlay(raw, fsm_controller, robot_client, gemini_engine, local_vision)
+        ok, encoded = cv2.imencode(".jpg", hud, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
+        if ok:
+            frame_bytes = encoded.tobytes()
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n"
+            )
+        time.sleep(0.065)
+
+
+@app.get("/video_feed")
+async def video_feed() -> StreamingResponse:
+    return StreamingResponse(
+        _mjpeg_generator(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Access-Control-Allow-Origin": "*",
+        },
+    )
+
+
+@app.websocket("/ws/telemetry")
+async def ws_telemetry(websocket: WebSocket) -> None:
+    await ws_hub.connect(websocket)
+    try:
+        await websocket.send_json(build_status_payload())
+        while True:
+            try:
+                msg = await asyncio.wait_for(websocket.receive_json(), timeout=0.5)
+                msg_type = str(msg.get("type") or "").lower()
+                if msg_type == "estop":
+                    await fsm_controller.emergency_stop()
+                elif msg_type == "cmd" and msg.get("cmd"):
+                    await robot_client.send_command(str(msg["cmd"]))
+                await websocket.send_json(build_status_payload())
+            except asyncio.TimeoutError:
+                await websocket.send_json(build_status_payload())
+    except WebSocketDisconnect:
+        ws_hub.disconnect(websocket)
+    except Exception:
+        ws_hub.disconnect(websocket)
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        "main:app",
+        host=os.getenv("BACKEND_HOST", "0.0.0.0"),
+        port=int(os.getenv("BACKEND_PORT", "8000")),
+        reload=False,
+    )

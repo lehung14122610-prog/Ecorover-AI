@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EcoRover AI — Trang Quản Trị Hệ Thống (/admin)</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="./config.js" defer></script>
+  <script src="./i18n.js" defer></script>
+  <script src="./auth.js" defer></script>
+  <script src="./layout.js" defer></script>
+  <script src="./admin.js" defer></script>
+</head>
+<body class="page-admin">
+  <div id="fileProtocolBanner" class="file-warn-banner" data-i18n="fileProtocolWarn" hidden></div>
+
+  <!-- Thanh Menu Liquid Glass cố định -->
+  <div id="appNavbar"></div>
+
+  <main class="admin-container">
+    <!-- TRẠNG THÁI 1: CHƯA ĐĂNG NHẬP -->
+    <section id="adminLoginGate" class="admin-gate-card" hidden>
+      <div style="font-size: 42px;">🔐</div>
+      <h1 style="font-size: 22px; font-weight: 800;" data-i18n="adminGateLoginTitle">Yêu Cầu Đăng Nhập Quản Trị</h1>
+      <p style="font-size: 13.5px; color: var(--text-secondary);" data-i18n="adminGateLoginDesc">
+        Trang Quản trị chỉ dành cho tài khoản Google có vai trò Admin hoặc Super Admin.
+      </p>
+      <button type="button" id="gateGoogleSignInBtn" class="btn btn-primary btn-lg" data-i18n="navLoginGoogle">
+        Đăng nhập Google
+      </button>
+    </section>
+
+    <!-- TRẠNG THÁI 2: ĐÃ ĐĂNG NHẬP NHƯNG CHƯA CÓ QUYỀN ADMIN -->
+    <section id="adminDeniedGate" class="admin-gate-card" hidden>
+      <div style="font-size: 42px;">🛡️</div>
+      <h1 style="font-size: 22px; font-weight: 800;" data-i18n="adminGateDeniedTitle">Tài Khoản Chưa Có Quyền Quản Trị</h1>
+      <p style="font-size: 13.5px; color: var(--text-secondary);" data-i18n="adminGateDeniedDesc">
+        Tài khoản hiện tại của bạn chưa được cấp quyền Admin. Vui lòng liên hệ Super Admin để được cấp quyền truy cập.
+      </p>
+      <a href="/" class="btn btn-primary" data-i18n="navHome">Trang chủ</a>
+    </section>
+
+    <!-- TRẠNG THÁI 3: TRUNG TÂM QUẢN TRỊ CHÍNH -->
+    <section id="adminDashboard" style="display: flex; flex-direction: column; gap: 18px;" hidden>
+      <div class="admin-header-bar">
+        <div>
+          <h1 class="admin-title-h1" data-i18n="adminPageTitle">Trung Tâm Quản Trị Hệ Thống</h1>
+          <p style="font-size: 13.5px; color: var(--text-muted); margin-top: 2px;" data-i18n="adminPageSub">
+            Quản lý người dùng Google, phân quyền đa tầng RBAC, dữ liệu thu gom và nhật ký kiểm toán.
+          </p>
+        </div>
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+          <span id="adminModeBadge" class="status-pill">LIVE FIREBASE RTDB</span>
+          <button type="button" id="adminRefreshBtn" class="btn" data-i18n="btnRefreshLive">↻ Làm mới</button>
+        </div>
+      </div>
+
+      <!-- 4 THẺ THỐNG KÊ TỔNG QUAN -->
+      <div class="admin-stats-grid">
+        <div class="admin-stat-card">
+          <div class="field-label" data-i18n="adminStatUsers">Tổng người dùng</div>
+          <div id="statAdminUsers" class="admin-stat-num">0</div>
+        </div>
+        <div class="admin-stat-card">
+          <div class="field-label" data-i18n="adminStatPrivileged">Admin &amp; Operator</div>
+          <div id="statAdminPrivileged" class="admin-stat-num" style="color: #c084fc;">0</div>
+        </div>
+        <div class="admin-stat-card">
+          <div class="field-label" data-i18n="adminStatItems">Rác đã ghi nhận</div>
+          <div id="statAdminItems" class="admin-stat-num" style="color: var(--eco-mint);">0</div>
+        </div>
+        <div class="admin-stat-card">
+          <div class="field-label" data-i18n="adminStatAudits">Nhật ký kiểm toán</div>
+          <div id="statAdminAudits" class="admin-stat-num" style="color: #38bdf8;">0</div>
+        </div>
+      </div>
+
+      <!-- THANH CHUYỂN TAB QUẢN TRỊ -->
+      <div class="admin-tabs" role="tablist">
+        <button type="button" class="admin-tab-btn active" data-admin-tab="users" data-i18n="adminTabUsers">
+          👥 Người dùng &amp; Phân quyền
+        </button>
+        <button type="button" id="tabBtnPreassign" class="admin-tab-btn" data-admin-tab="preassign" data-i18n="adminTabPreassign" hidden>
+          ✉️ Cấp quyền trước (Email)
+        </button>
+        <button type="button" class="admin-tab-btn" data-admin-tab="data" data-i18n="adminTabData">
+          🗂️ Phiên &amp; Bằng chứng
+        </button>
+        <button type="button" class="admin-tab-btn" data-admin-tab="ai_keys" data-i18n="adminTabAiKeys">
+          🔑 Xoay Key AI (Quota Pool)
+        </button>
+        <button type="button" class="admin-tab-btn" data-admin-tab="audit" data-i18n="adminTabAudit">
+          🛡️ Nhật ký kiểm toán
+        </button>
+      </div>
+
+      <!-- TAB 1: QUẢN LÝ NGƯỜI DÙNG & PHÂN QUYỀN -->
+      <div id="panelTabUsers" class="admin-card">
+        <div class="admin-toolbar">
+          <input
+            type="search"
+            id="userSearchInput"
+            class="input-sm"
+            style="max-width: 310px;"
+            data-i18n-placeholder="adminSearchPlaceholder"
+            placeholder="Tìm theo tên hoặc email Google..."
+          />
+          <div class="filter-pills" id="roleFilterPills">
+            <button type="button" class="filter-pill active" data-role-filter="all" data-i18n="adminFilterAll">Tất cả</button>
+            <button type="button" class="filter-pill" data-role-filter="admin" data-i18n="adminFilterAdmin">Admin</button>
+            <button type="button" class="filter-pill" data-role-filter="operator" data-i18n="adminFilterOperator">Operator</button>
+            <button type="button" class="filter-pill" data-role-filter="user" data-i18n="adminFilterUser">Member</button>
+            <button type="button" class="filter-pill" data-role-filter="banned" data-i18n="adminFilterBanned">Đã khóa</button>
+          </div>
+        </div>
+
+        <div class="table-scroll">
+          <table class="admin-table">
+            <thead>
+              <tr>
+                <th data-i18n="adminColUser">Tài khoản Google</th>
+                <th data-i18n="adminColRole">Vai trò</th>
+                <th data-i18n="adminColPerms">Quyền chi tiết</th>
+                <th data-i18n="adminColStatus">Trạng thái</th>
+                <th data-i18n="adminColLastLogin">Đăng nhập gần nhất</th>
+                <th data-i18n="adminColActions">Thao tác</th>
+              </tr>
+            </thead>
+            <tbody id="adminUsersTbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- TAB 2: CẤP QUYỀN TRƯỚC THEO EMAIL (CHỈ SUPER ADMIN TIER NGẦM) -->
+      <div id="panelTabPreassign" class="admin-card" hidden>
+        <div>
+          <h2 style="font-size: 16px; font-weight: 800; color: #fef08a;" data-i18n="adminPreassignTitle">
+            Cấp Quyền Trước Qua Email Google
+          </h2>
+          <p style="font-size: 13px; color: var(--text-secondary); margin-top: 4px;" data-i18n="adminPreassignDesc">
+            Nhập địa chỉ Gmail của thành viên/giáo viên. Ngay khi họ đăng nhập Google lần đầu, hệ thống sẽ tự động cấp đúng vai trò đã chọn.
+          </p>
+        </div>
+
+        <form id="preassignForm" class="preassign-form">
+          <input
+            type="email"
+            id="preassignEmailInput"
+            class="input-sm"
+            required
+            data-i18n-placeholder="adminPreassignEmailPlaceholder"
+            placeholder="vd: thanhvien.stem@gmail.com"
+          />
+          <select id="preassignRoleSelect" class="select-sm">
+            <option value="operator">Operator (Điều khiển &amp; Ghi log)</option>
+            <option value="admin">Admin (Quản trị hệ thống)</option>
+          </select>
+          <input
+            type="text"
+            id="preassignNoteInput"
+            class="input-sm"
+            data-i18n-placeholder="adminPreassignNotePlaceholder"
+            placeholder="Ghi chú (vd: Đội trưởng phần cứng)"
+          />
+          <button type="submit" class="btn btn-violet" data-i18n="adminPreassignSubmit">+ Cấp quyền ngay</button>
+        </form>
+
+        <div class="table-scroll">
+          <table class="admin-table">
+            <thead>
+              <tr>
+                <th>Email Google</th>
+                <th data-i18n="adminColRole">Vai trò</th>
+                <th>Ghi chú</th>
+                <th data-i18n="adminColActions">Thao tác</th>
+              </tr>
+            </thead>
+            <tbody id="preassignTbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- TAB 3: PHIÊN NHIỆM VỤ & BẰNG CHỨNG -->
+      <div id="panelTabData" class="admin-card" hidden>
+        <div class="admin-toolbar">
+          <strong style="font-size: 14px; color: var(--eco-cyan);" data-i18n="galleryTitle">
+            LƯỚI 20 ẢNH BẰNG CHỨNG MỚI NHẤT
+          </strong>
+          <button type="button" id="adminResetDemoBtn" class="btn btn-danger-outline" data-i18n="btnResetDemo">
+            🗑️ Xóa dữ liệu mẫu (Reset Demo)
+          </button>
+        </div>
+        <div class="table-scroll">
+          <table class="admin-table">
+            <thead>
+              <tr>
+                <th>Ảnh</th>
+                <th>Phân loại</th>
+                <th>Tác động</th>
+                <th>Nguồn</th>
+                <th>Thời gian</th>
+                <th data-i18n="adminColActions">Thao tác</th>
+              </tr>
+            </thead>
+            <tbody id="adminLogsTbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- TAB 4: XOAY KEY FREE GOOGLE AI STUDIO & QUOTA MATRIX -->
+      <div id="panelTabAiKeys" class="admin-card" hidden>
+        <div class="ai-key-security-banner">
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+            <span class="role-badge role-operator">🔒 AES-256-GCM VAULT</span>
+            <strong style="font-size: 14.5px; color: #ecfdf5;" data-i18n="aiKeysTitle">
+              Bể Xoay Vòng Key Free Google AI Studio (5 RPM • 20 RPD / Key)
+            </strong>
+          </div>
+          <p style="font-size: 12.5px; color: var(--text-secondary); margin-top: 5px;" data-i18n="aiKeysSecurityNote">
+            Mọi API Key nhập vào đều được mã hóa AES-256-GCM ngay tại Cloudflare Worker trước khi lưu Firebase RTDB. Giao diện và cơ sở dữ liệu công khai không bao giờ hiển thị key gốc; thuật toán luôn ưu tiên key dùng ít nhất để dàn trải đều tải trên toàn bể.
+          </p>
+        </div>
+
+        <!-- 4 KPI BỂ QUOTA TỔNG HỢP -->
+        <div class="ai-pool-kpi-grid">
+          <div class="ai-pool-kpi">
+            <div class="field-label" data-i18n="aiPoolKeysCount">Key hoạt động / Sẵn sàng</div>
+            <div id="aiPoolActiveVal" class="ai-pool-kpi-val">0 / 0</div>
+            <div class="ai-pool-kpi-sub" id="aiPoolTotalSub">0 keys trong bể</div>
+          </div>
+          <div class="ai-pool-kpi">
+            <div class="field-label" data-i18n="aiPoolRpmCap">Công suất RPM tổng hợp</div>
+            <div id="aiPoolRpmVal" class="ai-pool-kpi-val" style="color: #38bdf8;">0 RPM</div>
+            <div class="ai-pool-kpi-sub" id="aiPoolRpmSub">Còn 0 lượt/phút</div>
+          </div>
+          <div class="ai-pool-kpi">
+            <div class="field-label" data-i18n="aiPoolRpdCap">Bể Quota Ngày (RPD Pool)</div>
+            <div id="aiPoolRpdVal" class="ai-pool-kpi-val" style="color: var(--eco-mint);">0 / 0</div>
+            <div class="ai-pool-progress-track">
+              <div id="aiPoolRpdBar" class="ai-pool-progress-fill" style="width: 0%;"></div>
+            </div>
+            <div class="ai-pool-kpi-sub" id="aiPoolRpdSub">Reset 00:00 PT</div>
+          </div>
+          <div class="ai-pool-kpi">
+            <div class="field-label" data-i18n="aiPoolNextKey">Key kế tiếp (Dàn trải đều)</div>
+            <div id="aiPoolNextVal" class="ai-pool-kpi-val" style="font-size: 15px; color: #c084fc;">—</div>
+            <div class="ai-pool-kpi-sub" id="aiPoolNextSub">Chưa có key sẵn sàng</div>
+          </div>
+        </div>
+
+        <!-- FORM THÊM 1 HOẶC NHIỀU KEY -->
+        <form id="aiKeyAddForm" class="ai-key-add-form">
+          <div class="ai-key-form-row">
+            <div class="field-group">
+              <label for="aiKeyLabelInput" class="field-label" data-i18n="aiKeyLabelLbl">Nhãn nhận diện (tùy chọn)</label>
+              <input
+                type="text"
+                id="aiKeyLabelInput"
+                class="input-sm"
+                data-i18n-placeholder="aiKeyLabelPh"
+                placeholder="VD: Gmail Học sinh #1"
+              />
+            </div>
+            <div class="field-group">
+              <label for="aiKeyRpmInput" class="field-label">RPM / Key</label>
+              <input type="number" id="aiKeyRpmInput" class="input-sm mono" min="1" max="1000" value="5" />
+            </div>
+            <div class="field-group">
+              <label for="aiKeyRpdInput" class="field-label">RPD / Key</label>
+              <input type="number" id="aiKeyRpdInput" class="input-sm mono" min="1" max="100000" value="20" />
+            </div>
+          </div>
+
+          <div class="field-group">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <label for="aiKeySecretTextarea" class="field-label" data-i18n="aiKeyInputLbl">
+                Google AI Studio API Key (hỗ trợ dán nhiều key, mỗi dòng 1 key)
+              </label>
+              <button type="button" id="toggleAiKeyMaskBtn" class="btn" style="padding: 3px 9px; font-size: 11px;" data-i18n="btnToggleSecret">
+                Hiện/Ẩn
+              </button>
+            </div>
+            <textarea
+              id="aiKeySecretTextarea"
+              class="input-sm mono ai-key-textarea masked-input"
+              rows="2"
+              spellcheck="false"
+              autocomplete="off"
+              data-i18n-placeholder="aiKeyInputPh"
+              placeholder="AIzaSy... (dán 1 key hoặc nhiều key mỗi dòng để cộng dồn bể 5 RPM / 20 RPD)"
+            ></textarea>
+          </div>
+
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
+            <span style="font-size: 11.5px; color: var(--text-muted);" data-i18n="aiKeySafeHint">
+              🛡️ Key được che tự động khi nhập &amp; mã hóa AES-256-GCM trước khi ghi DB.
+            </span>
+            <button type="submit" id="addAiKeySubmitBtn" class="btn btn-primary" data-i18n="btnAddAiKeys">
+              🔒 + Thêm &amp; Mã Hóa Key
+            </button>
+          </div>
+        </form>
+
+        <!-- THANH CÔNG CỤ MATRIX QUOTA -->
+        <div class="admin-toolbar" style="margin-top: 4px;">
+          <div>
+            <strong style="font-size: 14.5px; color: var(--eco-cyan);" data-i18n="aiMatrixTitle">
+              📊 Matrix Quản Lý Quota Key (5 RPM × 20 RPD)
+            </strong>
+            <div style="font-size: 11.5px; color: var(--text-muted); margin-top: 2px;" data-i18n="aiMatrixLegend">
+              Mỗi ô RPM = 1 lượt trong 60s • Mỗi ô RPD = 1 lượt trong ngày (20 ô/key) • Tự động xoay sang key dùng ít nhất
+            </div>
+          </div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button type="button" id="simRotationBtn" class="btn btn-violet" data-i18n="btnSimRotation">
+              🧪 Test Xoay Đều (10 lượt)
+            </button>
+            <button type="button" id="refreshAiKeysBtn" class="btn" data-i18n="btnRefreshLive">
+              ↻ Làm mới
+            </button>
+          </div>
+        </div>
+
+        <!-- HỘP KẾT QUẢ MÔ PHỎNG XOAY KEY -->
+        <div id="aiRotationSimBox" class="ai-sim-box" hidden></div>
+
+        <!-- BẢNG MATRIX QUẢN LÝ QUOTA KEY -->
+        <div class="table-scroll">
+          <table class="admin-table ai-matrix-table">
+            <thead>
+              <tr>
+                <th data-i18n="aiColKey">Key &amp; Nhãn</th>
+                <th data-i18n="adminColStatus">Trạng thái</th>
+                <th data-i18n="aiColRpmMatrix">Matrix 5 RPM (60s)</th>
+                <th data-i18n="aiColRpdMatrix">Matrix 20 RPD (Bể Ngày)</th>
+                <th data-i18n="aiColShare">Chia tải</th>
+                <th data-i18n="adminColActions">Thao tác</th>
+              </tr>
+            </thead>
+            <tbody id="aiKeysMatrixTbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- TAB 5: NHẬT KÝ KIỂM TOÁN -->
+      <div id="panelTabAudit" class="admin-card" hidden>
+        <div class="table-scroll">
+          <table class="admin-table">
+            <thead>
+              <tr>
+                <th>Thời gian</th>
+                <th>Người thực hiện</th>
+                <th>Hành động</th>
+                <th>Đối tượng</th>
+                <th>Chi tiết</th>
+              </tr>
+            </thead>
+            <tbody id="adminAuditTbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL CHỈNH SỬA PHÂN QUYỀN USER -->
+  <div id="editRoleModal" class="modal-backdrop" hidden>
+    <div class="modal-box left-align" role="dialog" aria-modal="true" aria-labelledby="editRoleModalTitle">
+      <h3 id="editRoleModalTitle" style="font-size: 18px; font-weight: 800;" data-i18n="adminEditModalTitle">
+        Cập Nhật Vai Trò &amp; Quyền Hạn
+      </h3>
+      <div id="editTargetSummary" style="font-size: 13px; color: var(--eco-mint); font-family: var(--font-mono);"></div>
+
+      <div class="field-group">
+        <label for="editRoleSelect" class="field-label" data-i18n="adminRoleSelectLabel">Chọn vai trò tài khoản</label>
+        <select id="editRoleSelect" class="select-sm"></select>
+      </div>
+
+      <div class="field-group">
+        <label for="editStatusSelect" class="field-label" data-i18n="adminStatusSelectLabel">Trạng thái tài khoản</label>
+        <select id="editStatusSelect" class="select-sm">
+          <option value="active" data-i18n="adminStatusActive">Hoạt động</option>
+          <option value="banned" data-i18n="adminStatusBanned">Đã khóa</option>
+        </select>
+      </div>
+
+      <div class="field-group">
+        <span class="field-label" data-i18n="adminPermsGroupLabel">Ma trận quyền hạn chi tiết</span>
+        <div class="perm-checkbox-list">
+          <label class="perm-checkbox-item">
+            <input type="checkbox" id="permDriveChk" />
+            <span data-i18n="permDrive">Điều khiển Buồng lái (/cockpit)</span>
+          </label>
+          <label class="perm-checkbox-item">
+            <input type="checkbox" id="permUploadChk" />
+            <span data-i18n="permUpload">Chụp &amp; Ghi dữ liệu lên Cloud</span>
+          </label>
+          <label class="perm-checkbox-item">
+            <input type="checkbox" id="permResetChk" />
+            <span data-i18n="permReset">Đặt lại dữ liệu mẫu (Reset Demo)</span>
+          </label>
+          <label class="perm-checkbox-item">
+            <input type="checkbox" id="permManageChk" />
+            <span data-i18n="permManage">Truy cập Trang Quản trị (/admin)</span>
+          </label>
+        </div>
+      </div>
+
+      <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px;">
+        <button type="button" id="cancelEditRoleBtn" class="btn" data-i18n="adminCancelBtn">Hủy</button>
+        <button type="button" id="saveEditRoleBtn" class="btn btn-primary" data-i18n="adminSaveBtn">Lưu thay đổi</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Chân trang Footer -->
+  <div id="appFooter"></div>
+</body>
+</html>
