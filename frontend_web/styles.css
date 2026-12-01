@@ -2639,7 +2639,25 @@ body.page-admin {
 }
 
 .footer-copy-text {
-  letter-spacing: 0.1px;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.5;
+  color: #a5b4cb;
+  letter-spacing: 0.15px;
+}
+
+.footer-powered-link {
+  color: #34d399;
+  font-weight: 700;
+  text-decoration: none;
+  border-bottom: 1px solid rgba(52, 211, 153, 0.35);
+  transition: color 0.18s ease, border-color 0.18s ease, text-shadow 0.18s ease;
+}
+
+.footer-powered-link:hover {
+  color: #6ee7b7;
+  border-bottom-color: #6ee7b7;
+  text-shadow: 0 0 10px rgba(52, 211, 153, 0.35);
 }
 
 .footer-back-top {

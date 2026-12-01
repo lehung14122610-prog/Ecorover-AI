@@ -277,7 +277,15 @@
           </div>
 
           <div class="footer-bottom">
-            <span class="footer-copy-text" data-i18n="footerCopyright">${escapeHtml(i18n().t('footerCopyright'))}</span>
+            <span class="footer-copy-text">
+              <span data-i18n="footerCopyright">${escapeHtml(i18n().t('footerCopyright'))}</span>
+              <a
+                href="https://github.com/lehung14122610-prog/Ecorover-AI"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="footer-powered-link"
+              >Powered by Lê Hưng</a>.
+            </span>
             <button type="button" id="footerBackTopBtn" class="footer-back-top" data-i18n="footerBackTop">
               ${escapeHtml(i18n().t('footerBackTop'))}
             </button>

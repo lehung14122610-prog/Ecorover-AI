@@ -104,7 +104,7 @@
       footerColContact: 'Liên Hệ',
       footerLinkCockpit: 'Buồng lái điều khiển',
       footerLinkLive: 'Theo dõi trực tiếp',
-      footerCopyright: '© 2026 EcoRover AI. Toàn bộ quyền được bảo lưu. Powered by Lê Hưng.',
+      footerCopyright: '© 2026 EcoRover AI. Toàn bộ quyền được bảo lưu.',
       footerBackTop: 'Lên đầu trang ↑',
 
       // Cockpit Vision
@@ -432,7 +432,7 @@
       footerColContact: 'Contact',
       footerLinkCockpit: 'Mission Cockpit',
       footerLinkLive: 'Live Impact Dashboard',
-      footerCopyright: '© 2026 EcoRover AI. All rights reserved. Powered by Lê Hưng.',
+      footerCopyright: '© 2026 EcoRover AI. All rights reserved.',
       footerBackTop: 'Back to top ↑',
 
       // Cockpit Vision
