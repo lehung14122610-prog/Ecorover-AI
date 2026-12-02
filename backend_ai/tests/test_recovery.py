@@ -62,6 +62,11 @@ async def test_reconnect_handshake_and_stop_priority(fault):
             and robot.distance_cm == 17
             and robot.network == "STA"
         )
+        assert robot.home_estimate_valid
+        assert (await robot.connect())["ok"]
+        assert not robot.home_estimate_valid
+        robot.mark_station()
+        assert robot.home_estimate_valid
     else:
         assert "C1" not in sent
 

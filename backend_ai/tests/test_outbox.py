@@ -64,3 +64,21 @@ def test_onboarding_preserves_custom_config_and_checks_digest(tmp_path):
         opener=lambda *a, **k: io.BytesIO(b"dummy"),
     )
     assert target.read_bytes() == b"dummy"
+
+
+def test_model_redirect_keeps_team_token_on_original_origin():
+    from urllib.request import Request
+    from fetch_model import ModelRedirect
+
+    request = Request(
+        "https://team.invalid/models", headers={"Authorization": "Bearer dummy"}
+    )
+    handler = ModelRedirect()
+
+    def redirect(url):
+        return handler.redirect_request(request, None, 302, "Found", {}, url)
+
+    assert redirect("https://team.invalid/release").has_header("Authorization")
+    assert not redirect("https://assets.invalid/signed").has_header("Authorization")
+    with pytest.raises(ValueError):
+        redirect("http://assets.invalid/insecure")

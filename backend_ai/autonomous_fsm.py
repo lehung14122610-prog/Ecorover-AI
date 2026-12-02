@@ -667,7 +667,7 @@ class AutonomousFSM:
             # Other bins locate the station; approach the cluster only with room to move.
             offset = station-.5 + (self.robot.cam_angle-90)/120
             cmd = ("R" if offset>0 else "L") if abs(offset)>.15 else "V"
-        elif math.hypot(x,y)>35 and time.monotonic()-self.search_since<12:
+        elif self.robot.home_estimate_valid and math.hypot(x,y)>35 and time.monotonic()-self.search_since<12:
             self.navigation="DEAD_RECKONING"
             error=math.atan2(-y,-x)-heading
             error=math.atan2(math.sin(error),math.cos(error))
@@ -878,6 +878,7 @@ class AutonomousFSM:
                         finally:
                             self.is_grabbing_or_dropping = False
                         self.last_drop={"reply":drop_res["reply"],"marker_id":self.target_zone_id,"type":self.locked_waste_type}
+                        self.robot.mark_station()
                         self.target_zone_id=None
                         self.search_since=time.monotonic()
                         self.carrying_trash = False

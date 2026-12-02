@@ -9,9 +9,18 @@ from urllib.parse import urlsplit
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        return None
+class ModelRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urlsplit(req.full_url), urlsplit(newurl)
+        if new.scheme != "https" or not new.hostname or new.username or new.password:
+            raise ValueError("Model redirect requires HTTPS")
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected and (old.hostname, old.port or 443) != (
+            new.hostname,
+            new.port or 443,
+        ):
+            redirected.remove_header("Authorization")
+        return redirected
 
 
 def ensure_model(target, url, expected, token=None, opener=None):
@@ -33,7 +42,9 @@ def ensure_model(target, url, expected, token=None, opener=None):
     )
     tmp = None
     try:
-        with (opener or build_opener(NoRedirect()).open)(request, timeout=45) as source:
+        with (opener or build_opener(ModelRedirect()).open)(
+            request, timeout=45
+        ) as source:
             with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as out:
                 tmp = Path(out.name)
                 sha = hashlib.sha256()

@@ -43,6 +43,8 @@ class RobotClient:
         self.latched = self.mode != "SIMULATOR"
         self.camera_ready = lambda: False
         self.history = deque(maxlen=100)
+        self._has_connected = False
+        self.home_estimate_valid = True
         self.x_cm = self.y_cm = self.heading = 0.0
         self.drive_since = time.monotonic()
         self.cam_angle = 90 if self.mode == "SIMULATOR" else None
@@ -78,7 +80,8 @@ class RobotClient:
                     raise ValueError("Invalid bridge health")
                 if generation != self.generation:
                     return self.record("S", "ERR:SUPERSEDED", "failed")
-                self.x_cm = self.y_cm = self.heading = 0.0
+                if self._has_connected:
+                    self.home_estimate_valid = False
                 self.epoch, self.network = health["epoch"], health["network"]
             for cmd in ("S", "Q", "T", "H", "C1"):
                 if generation != self.generation:
@@ -89,6 +92,7 @@ class RobotClient:
                 if not entry["ok"]:
                     return entry
             self.last_fault = None
+            self._has_connected = True
             self.connected, self.latched = True, False
             return entry
 
@@ -123,6 +127,11 @@ class RobotClient:
             "D": "DONE:DROP",
             "H": "OK:HEARTBEAT",
         }.get(cmd, "OK:CAM")
+
+    def mark_station(self):
+        self.x_cm = self.y_cm = self.heading = 0.0
+        self.drive_since = time.monotonic()
+        self.home_estimate_valid = True
 
     def estimate_pose(self):
         dt = min(0.5, max(0.0, time.monotonic() - self.drive_since))

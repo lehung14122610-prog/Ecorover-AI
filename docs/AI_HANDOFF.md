@@ -25,3 +25,5 @@ Final regression expanded to 37 Python PASS, 1 trained-model skip. Camera and so
 Verified a clean local clone from 9ae88c7: start_local.bat --smoke served all five pages; start_ai.bat --smoke created its venv and .env and exited with a missing-team-checksum diagnostic. No tracked changes. Remote has main only, no tags or releases distributing trained weights.
 
 ESP32 quiet-link epoch expiry compiled for AI-Thinker: 1070403 B flash and 57812 B static RAM. Previous reconnect attempts are rejected while a connect is pending. Expired link status and missing Firebase configuration now fail closed.
+
+Team model retrieval accepts HTTPS asset redirects and strips cross-origin bearer credentials. Reconnect invalidates dead reckoning until station reacquisition.
