@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import math
 import os
 import re
 import time
@@ -41,6 +42,8 @@ class RobotClient:
         self.latched = self.mode != "SIMULATOR"
         self.camera_ready = lambda: False
         self.history = deque(maxlen=100)
+        self.x_cm = self.y_cm = self.heading = 0.0
+        self.drive_since = time.monotonic()
         self.cam_angle = 90
         self.drive_state = "S" if not self.latched else "UNKNOWN"
         self.gripper_closed = False if not self.latched else None
@@ -65,6 +68,7 @@ class RobotClient:
                 if (health.get("protocol") != 1 or health.get("network") not in ("AP","STA")
                         or not re.fullmatch(r"[0-9a-f]{8}",str(health.get("epoch","")))):
                     raise ValueError("Invalid bridge health")
+                self.x_cm = self.y_cm = self.heading = 0.0
                 self.epoch, self.network = health["epoch"], health["network"]
             entry = await self._exchange("S", self.generation)
             if entry["ok"]:
@@ -86,6 +90,18 @@ class RobotClient:
         if cmd in MOVES: return "OK:MOVE:"+cmd
         return {"S":"OK:STOP","G":"DONE:GRAB","D":"DONE:DROP","H":"OK:HEARTBEAT"}.get(cmd,"OK:CAM")
 
+    def estimate_pose(self):
+        dt = min(.5, max(0.,time.monotonic()-self.drive_since))
+        speed = {"V":8., "F":16., "B":-16.}.get(self.drive_state,0.)
+        turn = {"R":1.6, "L":-1.6}.get(self.drive_state,0.)
+        return (self.x_cm + speed*dt*math.cos(self.heading),
+                self.y_cm + speed*dt*math.sin(self.heading), self.heading + turn*dt)
+
+    def _drive(self, new_state):
+        self.x_cm,self.y_cm,self.heading = self.estimate_pose()
+        self.drive_since = time.monotonic()
+        self.drive_state = new_state
+
     def _apply_ack(self, cmd, reply):
         if cmd == "Q":
             if not re.fullmatch(r"DIST:\d{1,3}", reply) or not 2 <= int(reply[5:]) <= 400:
@@ -101,13 +117,13 @@ class RobotClient:
             if reply != self._sim_ack(cmd):
                 raise ValueError(reply if re.fullmatch(r"ERR:[A-Z_]{1,32}",reply) else "Invalid ACK")
             if cmd in MOVES or cmd == "S":
-                self.drive_state = cmd
+                self._drive(cmd)
                 if self.mode == "SIMULATOR" and cmd in ("F","V","B"):
                     self.distance_cm = min(90.,max(10.,self.distance_cm+(2.5 if cmd=="B" else -2.5)))
             elif cmd in ("G","D"):
                 self.gripper_closed = cmd == "G"
                 self.arm_state = "CARRY" if self.gripper_closed else "REST"
-                self.drive_state = "S"
+                self._drive("S")
             elif cmd in CAM_PRESETS or cmd.startswith("P"):
                 self.cam_angle = CAM_PRESETS[cmd] if cmd in CAM_PRESETS else int(cmd[1:])
 

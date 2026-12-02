@@ -14,6 +14,7 @@ Chế độ HYBRID (Song song OpenVINO YOLO26s liên tục + Gemini ER-2 định
 from __future__ import annotations
 
 import asyncio
+import math
 from collections import deque
 from datetime import datetime
 import os
@@ -32,7 +33,7 @@ from gemini_er2 import (
     compute_box_metrics,
 )
 from robot_client import RobotClient
-from vision_local import LocalVisionEngine, detect_aruco_zone
+from vision_local import LocalVisionEngine, detect_aruco_zone, box_iou_1000
 
 
 class FSMPhase(str, Enum):
@@ -54,6 +55,8 @@ FIVE_PHASES_ORDER = [
     FSMPhase.PAN_FIND_ZONE.value,
     FSMPhase.RETURN_AND_DROP.value,
 ]
+
+ZONE_IDS = {"plastic_bottle":0,"aluminum_can":1,"paper":2}
 
 SCAN_ANGLES = [90, 45, 20, 90, 135, 160]
 
@@ -110,6 +113,11 @@ class AutonomousFSM:
         self.yolo_miss_streak: int = 0
         self.carrying_trash: bool = False
         self.is_grabbing_or_dropping: bool = False
+        self.target_zone_id = None
+        self.navigation = "SCAN"
+        self.search_since = time.monotonic()
+        self.step_started = time.monotonic()
+        self.last_drop = None
         self.locked_waste_type: str = "plastic_bottle"
         self.locked_confidence: float = 0.90
         self.locked_reason: str = ""
@@ -324,6 +332,8 @@ class AutonomousFSM:
 
     def get_active_er2_guidance(self) -> dict[str, Any] | None:
         """Trả về tọa độ dẫn đường từ ER-2 khi OpenVINO chưa bắt được (hiệu lực suốt chu kỳ 10s + đệm)."""
+        if self.robot.mode=="ESP32_HTTP":
+            return None  # Physical steering needs a match on the current video frame.
         if not self.er2_guidance_active or not self.er2_detection or not self.er2_detection.get("found"):
             return None
         ttl = max(self.hybrid_er2_interval_sec + 2.5, 12.5)
@@ -353,12 +363,27 @@ class AutonomousFSM:
             )
             await self._notify_state_change()
 
+            started = time.monotonic()
+            initial = self.yolo_detection or {}
+            generation = self.robot.generation
             er2_det = await self.gemini.analyze_snapshot(
                 frame_bgr,
                 task_mode="trash",
                 user_prompt=self.user_prompt,
                 wait_for_rate_limit=False,
             )
+            current = self.yolo_detection or {}
+            if (time.monotonic()-started > 3 or generation != self.robot.generation or
+                    (self.robot.mode=="ESP32_HTTP" and not self.robot.camera_ready())):
+                return
+            if initial.get("found") and (not current.get("found") or
+                    initial.get("target_type") != current.get("target_type") or
+                    box_iou_1000(initial["box_2d"],current["box_2d"]) < .25):
+                return
+            if er2_det.get("found") and current.get("found") and (
+                    er2_det.get("target_type") != current.get("target_type") or
+                    box_iou_1000(er2_det["box_2d"],current["box_2d"]) < .2):
+                return
             if er2_det.get("throttled"):
                 return
             if self.should_skip_periodic_er2():
@@ -626,38 +651,41 @@ class AutonomousFSM:
         return det
 
     async def detect_drop_zone(self, frame_bgr: np.ndarray) -> dict[str, Any]:
-        """
-        Tìm & bám biển ArUco ID=0 ở Pha 4–5:
-        - Ở HYBRID & OFFLINE_YOLO: chạy 100% bằng OpenCV ArUco cục bộ, KHÔNG gọi ER-2.
-        """
-        aruco_det = detect_aruco_zone(
-            frame_bgr,
-            target_id=0,
-            drop_ymax_threshold=self.DropYmaxThreshold,
-        )
-        self.aruco_detection = aruco_det
-        if aruco_det.get("found") or self.active_engine in ("HYBRID", "OFFLINE_YOLO"):
-            self.last_detection = aruco_det
-            return aruco_det
+        marker = detect_aruco_zone(frame_bgr,target_id=self.target_zone_id,
+                                   drop_ymax_threshold=self.DropYmaxThreshold)
+        self.aruco_detection = self.last_detection = marker
+        return marker
 
-        er2_zone = await self.gemini.analyze_snapshot(
-            frame_bgr,
-            task_mode="zone",
-            user_prompt=self.user_prompt,
-            wait_for_rate_limit=False,
-        )
-        if er2_zone.get("ok") and er2_zone.get("found") and not er2_zone.get("throttled"):
-            self.er2_detection = er2_zone
-            self.er2_detection_ts = time.time()
-            self.last_detection = er2_zone
-            return er2_zone
-
-        self.last_detection = aruco_det
-        return aruco_det
+    async def _seek_station(self, detection):
+        angle = SCAN_ANGLES[self.scan_idx % len(SCAN_ANGLES)]
+        self.scan_idx += 1
+        x,y,heading=self.robot.estimate_pose()
+        station=detection.get("station_center")
+        if station is not None:
+            self.navigation="STATION"
+            # Other bins locate the station; approach the cluster only with room to move.
+            offset = station-.5 + (self.robot.cam_angle-90)/120
+            cmd = ("R" if offset>0 else "L") if abs(offset)>.15 else "V"
+        elif math.hypot(x,y)>35 and time.monotonic()-self.search_since<12:
+            self.navigation="DEAD_RECKONING"
+            error=math.atan2(-y,-x)-heading
+            error=math.atan2(math.sin(error),math.cos(error))
+            cmd = ("R" if error>0 else "L") if abs(error)>.35 else "V"
+        else:
+            self.navigation="SCAN"
+            cmd="S"
+        if cmd=="V" and (self.robot.distance_cm or 0)<25: cmd="S"
+        await self._command(cmd)
+        await self._command(f"P{angle}")
 
     async def _command(self, cmd):
+        if cmd!="S" and self.robot.mode=="ESP32_HTTP" and time.monotonic()-self.step_started>.75:
+            await self.robot.emergency_stop()
+            self.running=False
+            self.phase=FSMPhase.EMERGENCY_STOP
+            raise RuntimeError("Stale perception")
         entry = await self.robot.send_command(cmd)
-        if not entry["ok"]:
+        if not entry["ok"] or (cmd in ("G","D") and entry["reply"]!={"G":"DONE:GRAB","D":"DONE:DROP"}[cmd]):
             self.running = False
             self.phase = FSMPhase.EMERGENCY_STOP
             raise RuntimeError("Command failed: " + entry["reply"])
@@ -669,7 +697,14 @@ class AutonomousFSM:
         detection_override: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Thực thi đúng 1 nhịp suy luận & điều khiển của máy trạng thái 5 pha."""
+        self.step_started=time.monotonic()
         if self.phase == FSMPhase.EMERGENCY_STOP:
+            return self.get_state()
+        if self.step_started-self.search_since > (45 if self.carrying_trash else 60):
+            await self.robot.emergency_stop()
+            self.running=False
+            self.phase=FSMPhase.EMERGENCY_STOP
+            self.last_action_note="Search timeout"
             return self.get_state()
         if self.phase == FSMPhase.IDLE:
             self.phase = FSMPhase.PAN_SCAN_TRASH
@@ -682,7 +717,8 @@ class AutonomousFSM:
                 else await self.detect_trash_phase1(frame_bgr)
             )
             self.last_detection = det
-            if det.get("found"):
+            if det.get("found") and det.get("target_type") in ZONE_IDS:
+                await self._command("S")
                 self.locked_waste_type = normalize_waste_type(str(det.get("target_type") or "plastic_bottle"))
                 self.locked_confidence = float(det.get("confidence") or 0.90)
                 det_reason = str(det.get("reason") or "").strip()
@@ -698,6 +734,10 @@ class AutonomousFSM:
             else:
                 angle = SCAN_ANGLES[self.scan_idx % len(SCAN_ANGLES)]
                 self.scan_idx += 1
+                if det.get("ok") and self.robot.sensors_ok() and self.robot.distance_cm > 20:
+                    await self._command("V")
+                else:
+                    await self._command("S")
                 await self._command(f"P{angle}")
                 cd = self.gemini.get_er2_cooldown_remaining()
                 cd_note = f" (ER-2 hồi chiêu {cd:.0f}s)" if cd > 0 else ""
@@ -706,17 +746,12 @@ class AutonomousFSM:
         # PHA 2: ALIGN_BODY_TO_CAM
         elif self.phase == FSMPhase.ALIGN_BODY_TO_CAM:
             cam_deg = self.robot.cam_angle
-            if cam_deg < 78:
-                await self._command("L")
-                await self._command("C1")
-                self.last_action_note = f"Cổ cam lệch trái ({cam_deg}°) -> Xoay thân L & trả cam C1(90°)"
-            elif cam_deg > 102:
-                await self._command("R")
-                await self._command("C1")
-                self.last_action_note = f"Cổ cam lệch phải ({cam_deg}°) -> Xoay thân R & trả cam C1(90°)"
-            else:
-                await self._command("C1")
-                self.last_action_note = "Thân xe đã thẳng hướng camera (90°)"
+            if abs(cam_deg-90)>12:
+                await self._command("L" if cam_deg<90 else "R")
+                await asyncio.sleep(min(.24,abs(cam_deg-90)/240))
+            await self._command("S")
+            await self._command("C1")
+            self.last_action_note="Camera 90° — reacquire target"
             self.phase = FSMPhase.APPROACH_AND_GRAB
 
         # PHA 3: APPROACH_AND_GRAB (Bám vùng giữa 35%-65% bằng YOLO, kẹp khi ymax >= 0.82)
@@ -727,7 +762,7 @@ class AutonomousFSM:
                 else await self.detect_trash_phase3_tracking(frame_bgr)
             )
             self.last_detection = det
-            if not det.get("found"):
+            if not det.get("found") or det.get("target_type") != self.locked_waste_type:
                 self.lost_ticks += 1
                 await self._command("S")
                 if self.lost_ticks >= 3:
@@ -752,22 +787,29 @@ class AutonomousFSM:
                     self.last_action_note = f"Lệch phải ({metrics['x_center_norm']:.0%} > 65%) -> Bẻ lái R"
                 else:
                     if ymax_norm >= self.GrabYmaxThreshold:
+                        if self.robot.mode=="ESP32_HTTP" and (not self.robot.sensors_ok() or
+                                not 2 <= self.robot.distance_cm <= 30 or self.robot.cam_angle!=90 or
+                                det.get("er2_tracked") or det.get("coasting") or det.get("source_stream")=="ER2"):
+                            await self._command("S")
+                            return self.get_state()
                         self.is_grabbing_or_dropping = True
                         try:
                             await self._command("S")
                             grab_res = await self._command("G")
                         finally:
                             self.is_grabbing_or_dropping = False
+                        self.target_zone_id = ZONE_IDS[self.locked_waste_type]
+                        self.search_since = time.monotonic()
                         self.carrying_trash = True
                         self.er2_guidance_active = False
                         self._er2_verified_current_target = False
                         self.scan_idx = 0
                         self.phase = FSMPhase.PAN_FIND_ZONE
                         self.last_action_note = (
-                            f"Đạt tầm kẹp (ymax={ymax_norm:.2f} >= 0.82) -> {grab_res['reply']} -> Tìm ArUco ID=0"
+                            f"Đạt tầm kẹp (ymax={ymax_norm:.2f} >= 0.82) -> {grab_res['reply']} -> ArUco {self.target_zone_id}"
                         )
                     else:
-                        await self._command("F")
+                        await self._command("V")
                         self.last_action_note = (
                             f"Bám giữa ({metrics['x_center_norm']:.0%}), tiến tới mục tiêu (ymax={ymax_norm:.2f}/0.82)"
                         )
@@ -780,7 +822,7 @@ class AutonomousFSM:
                 else await self.detect_drop_zone(frame_bgr)
             )
             self.last_detection = zone_det
-            if zone_det.get("found"):
+            if zone_det.get("found") and zone_det.get("marker_id")==self.target_zone_id and self.target_zone_id is not None:
                 cam_deg = self.robot.cam_angle
                 if cam_deg < 78:
                     await self._command("L")
@@ -789,12 +831,10 @@ class AutonomousFSM:
                 await self._command("C1")
                 self.lost_ticks = 0
                 self.phase = FSMPhase.RETURN_AND_DROP
-                self.last_action_note = "Đã khóa trạm ArUco ID=0 -> Tiến về thả rác"
+                self.navigation="TARGET_MARKER"
+                self.last_action_note = f"ArUco {self.target_zone_id}"
             else:
-                angle = SCAN_ANGLES[self.scan_idx % len(SCAN_ANGLES)]
-                self.scan_idx += 1
-                await self._command(f"P{angle}")
-                self.last_action_note = f"Đang xoay cam P{angle}° tìm mã ArUco ID=0"
+                await self._seek_station(zone_det)
 
         # PHA 5: RETURN_AND_DROP
         elif self.phase == FSMPhase.RETURN_AND_DROP:
@@ -804,7 +844,7 @@ class AutonomousFSM:
                 else await self.detect_drop_zone(frame_bgr)
             )
             self.last_detection = zone_det
-            if not zone_det.get("found"):
+            if not zone_det.get("found") or self.target_zone_id is None or zone_det.get("marker_id")!=self.target_zone_id:
                 self.lost_ticks += 1
                 await self._command("S")
                 if self.lost_ticks >= 3:
@@ -825,12 +865,20 @@ class AutonomousFSM:
                     self.last_action_note = "Căn phải về trạm ArUco (R)"
                 else:
                     if ymax_norm >= self.DropYmaxThreshold:
+                        if (not self.carrying_trash or self.robot.cam_angle!=90 or not zone_det.get("pose_ok") or
+                                not self.robot.sensors_ok() or not 2 <= self.robot.distance_cm <= 30):
+                            await self._command("S")
+                            self.last_action_note="Drop blocked: pose/range"
+                            return self.get_state()
                         self.is_grabbing_or_dropping = True
                         try:
                             await self._command("S")
                             drop_res = await self._command("D")
                         finally:
                             self.is_grabbing_or_dropping = False
+                        self.last_drop={"reply":drop_res["reply"],"marker_id":self.target_zone_id,"type":self.locked_waste_type}
+                        self.target_zone_id=None
+                        self.search_since=time.monotonic()
                         self.carrying_trash = False
                         self.er2_guidance_active = False
                         snap = self.evidence_frame if self.evidence_frame is not None else frame_bgr
@@ -858,7 +906,7 @@ class AutonomousFSM:
                             f"{'OK' if sync_res.get('ok') else sync_res.get('error')}"
                         )
                     else:
-                        await self._command("F")
+                        await self._command("V")
                         self.last_action_note = f"Đang tiến vào trạm thả rác (ymax={ymax_norm:.2f})"
 
         await self._notify_state_change()
@@ -911,8 +959,11 @@ class AutonomousFSM:
         self.continuous = continuous
         if session_id is not None:
             self.session_id = session_id or None
+        if self.active_engine=="ER2_SNAPSHOT":
+            self.active_engine="HYBRID" if self.gemini.is_configured() else "OFFLINE_YOLO"
         self.running = True
-        self.phase = FSMPhase.PAN_SCAN_TRASH
+        self.phase = FSMPhase.PAN_FIND_ZONE if self.carrying_trash else FSMPhase.PAN_SCAN_TRASH
+        self.search_since = time.monotonic()
         self.scan_idx = 0
         self.lost_ticks = 0
         self.yolo_miss_streak = 0
@@ -1010,6 +1061,9 @@ class AutonomousFSM:
             "phase_index": phase_idx,
             "phases_order": FIVE_PHASES_ORDER,
             "carrying_trash": self.carrying_trash,
+            "carried_type": self.locked_waste_type if self.carrying_trash else None,
+            "target_zone_id":self.target_zone_id, "last_drop":self.last_drop,
+            "detected_ids":(self.aruco_detection or {}).get("detected_ids",[]), "navigation":self.navigation,
             "cycles_completed": self.cycles_completed,
             "user_prompt": self.user_prompt,
             "session_id": self.session_id,

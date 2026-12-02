@@ -51,16 +51,15 @@ class CameraStream:
         self.running = False
         self._thread: threading.Thread | None = None
         self._tick = 0
-        self._aruco_patch: np.ndarray | None = None
+        self._aruco_patches = {}
 
-    def _prepare_aruco_patch(self) -> np.ndarray:
-        if self._aruco_patch is None:
-            aruco_file = BASE_DIR / "assets" / "aruco_zone_id0.png"
-            if not aruco_file.exists():
-                generate_aruco_marker_png(aruco_file)
-            img = cv2.imread(str(aruco_file))
-            self._aruco_patch = cv2.resize(img, (120, 120), interpolation=cv2.INTER_AREA)
-        return self._aruco_patch
+    def _prepare_aruco_patch(self,marker_id=0):
+        if marker_id not in self._aruco_patches:
+            path = BASE_DIR / "assets" / f"aruco_zone_id{marker_id}.png"
+            if not path.exists():
+                generate_aruco_marker_png(path,marker_id=marker_id)
+            self._aruco_patches[marker_id] = cv2.resize(cv2.imread(str(path)),(120,120))
+        return self._aruco_patches[marker_id]
 
     def generate_synthetic_frame(self, cam_angle: int = 90, show_aruco: bool = False) -> np.ndarray:
         """Tạo frame mô phỏng 640x480 mượt khi máy tính không cắm webcam hoặc camera bận."""
@@ -78,7 +77,7 @@ class CameraStream:
             cv2.line(frame, (x_top, 210), (x_bot, h), (65, 90, 30), 1)
 
         if show_aruco:
-            patch = self._prepare_aruco_patch()
+            patch = self._prepare_aruco_patch(fsm_controller.target_zone_id or 0)
             ax = max(20, min(w - 140, w // 2 - 60 + int(math.sin(self._tick * 0.05) * 25) + pan_px // 2))
             ay = 225
             frame[ay : ay + 120, ax : ax + 120] = patch
@@ -120,7 +119,10 @@ class CameraStream:
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
                 return cap
             cap.release()
-        cap = cv2.VideoCapture(src)
+        if isinstance(src,str) and src.startswith("http://"):
+            cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG, [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 2500, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 1200])
+        else:
+            cap = cv2.VideoCapture(src)
         if cap.isOpened():
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
@@ -323,7 +325,7 @@ def draw_hud_overlay(
             cv2.rectangle(canvas, p1, p2, gold, 2)
             cv2.putText(
                 canvas,
-                f"[ARUCO ID:0] -> {aruco_det.get('suggested_action', 'F')}",
+                f"[ARUCO ID:{aruco_det.get('marker_id')}] -> {aruco_det.get('suggested_action', 'F')}",
                 (p1[0], max(46, p1[1] - 6)),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.44,
@@ -440,7 +442,7 @@ def _background_offline_vision_loop() -> None:
             if fsm_controller.active_engine in ("HYBRID", "OFFLINE_YOLO") and not fsm_controller.running:
                 raw = get_current_raw_frame()
                 yolo_det = local_vision.detect_trash_yolo(raw)
-                aruco_det = detect_aruco_zone(raw, target_id=0)
+                aruco_det = detect_aruco_zone(raw, target_id=fsm_controller.target_zone_id or 0)
                 fsm_controller.update_continuous_offline_vision(yolo_det, aruco_det)
         except Exception:
             pass
@@ -512,17 +514,22 @@ async def _hybrid_preview_er2_scheduler() -> None:
 
 async def monitor_robot():
     while True:
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(.15)
         if robot_client.mode != "ESP32_HTTP" or not robot_client.connected or robot_client.latched:
             continue
-        if not camera_stream.fresh():
-            await fsm_controller.emergency_stop()
-            continue
-        for cmd in ("Q","T"):
+        for cmd in ("Q","T","H"):
             entry = await robot_client.send_command(cmd)
             if not entry["ok"] or (cmd == "T" and robot_client.line != "00000"):
                 await fsm_controller.emergency_stop()
                 break
+
+
+async def monitor_camera():
+    # Camera STOP must not queue behind the UART poll for an active servo sequence.
+    while True:
+        await asyncio.sleep(.08)
+        if robot_client.mode=="ESP32_HTTP" and robot_client.connected and not robot_client.latched and not camera_stream.fresh():
+            await fsm_controller.emergency_stop()
 
 
 @asynccontextmanager
@@ -530,18 +537,21 @@ async def lifespan(_app: FastAPI):
     global _bg_vision_thread, _hybrid_preview_task
     if not (BASE_DIR / "assets" / "aruco_zone_id0.png").exists():
         generate_aruco_marker_png()
-    await gemini_engine.sync_quota_from_worker()
+    quota_task=asyncio.create_task(gemini_engine.sync_quota_from_worker())
     camera_stream.start()
     _bg_vision_stop.clear()
     _bg_vision_thread = threading.Thread(target=_background_offline_vision_loop, daemon=True)
     _bg_vision_thread.start()
     _hybrid_preview_task = asyncio.create_task(_hybrid_preview_er2_scheduler())
     delivery = asyncio.create_task(cloud_sync.run())
+    camera_guard = asyncio.create_task(monitor_camera())
     monitor = asyncio.create_task(monitor_robot())
     yield
     delivery.cancel()
     monitor.cancel()
-    await asyncio.gather(monitor, delivery, return_exceptions=True)
+    camera_guard.cancel()
+    quota_task.cancel()
+    await asyncio.gather(monitor, delivery, camera_guard, quota_task, return_exceptions=True)
     if _hybrid_preview_task and not _hybrid_preview_task.done():
         _hybrid_preview_task.cancel()
         try:
@@ -670,7 +680,7 @@ async def connect_robot(req: ConnectRequest):
             if not camera_stream.fresh():
                 raise ValueError("Waiting for live ESP32 camera")
             entry = await robot_client.connect()
-            for cmd in ("Q","T"):
+            for cmd in ("Q","T","H","C1"):
                 if entry["ok"]: entry = await robot_client.send_command(cmd)
             if not entry["ok"] or not robot_client.sensors_ok():
                 await robot_client.emergency_stop()
@@ -684,6 +694,11 @@ async def connect_robot(req: ConnectRequest):
 async def api_send_cmd(req: CmdRequest) -> dict[str, Any]:
     if req.mode and req.mode != robot_client.mode:
         raise HTTPException(409, "Use configured ROBOT_MODE")
+    if fsm_controller.running and req.cmd.upper() != "S":
+        raise HTTPException(409,"Autonomy owns motion commands")
+    if req.cmd.upper()=="S":
+        stopped=await fsm_controller.emergency_stop()
+        return {"ok":stopped["ok"],"entry":robot_client.history[0],"robot":robot_client.get_state()}
     try:
         entry = await robot_client.send_command(req.cmd)
     except ValueError as exc:
@@ -792,7 +807,14 @@ async def api_test_single_frame(req: SingleFrameTestRequest | None = None) -> di
     req = req or SingleFrameTestRequest()
     chosen_engine = (req.engine or fsm_controller.active_engine).strip().upper()
     prompt_text = req.prompt if req.prompt is not None else fsm_controller.user_prompt
-    frame = get_current_raw_frame()
+    if fsm_controller.running:
+        raise HTTPException(409,"Stop autonomy before a manual frame test")
+    try:
+        frame = get_current_raw_frame()
+    except RuntimeError as exc:
+        raise HTTPException(503,"Camera unavailable") from exc
+    if fsm_controller.should_skip_periodic_er2():
+        chosen_engine="OFFLINE_YOLO"
 
     live_notice = None
     if chosen_engine == "ER2_LIVE":
@@ -802,19 +824,19 @@ async def api_test_single_frame(req: SingleFrameTestRequest | None = None) -> di
             chosen_engine = "HYBRID"
 
     if req.task_mode == "zone":
-        detection = detect_aruco_zone(frame, target_id=0)
+        detection = detect_aruco_zone(frame, target_id=fsm_controller.target_zone_id or 0)
         fsm_controller.aruco_detection = detection
     elif chosen_engine == "OFFLINE_YOLO":
         detection = await asyncio.to_thread(local_vision.detect_trash_yolo, frame)
         fsm_controller.yolo_detection = detection
-        aruco_check = detect_aruco_zone(frame, target_id=0)
+        aruco_check = detect_aruco_zone(frame, target_id=fsm_controller.target_zone_id or 0)
         fsm_controller.aruco_detection = aruco_check
         if not detection.get("found") and aruco_check.get("found"):
             detection = aruco_check
     elif chosen_engine == "HYBRID":
         # Chạy song song cả Offline YOLO (khung xanh lá) lẫn Online ER-2 (khung cyan, nếu không hồi chiêu 429)
         yolo_det = await asyncio.to_thread(local_vision.detect_trash_yolo, frame)
-        aruco_det = detect_aruco_zone(frame, target_id=0)
+        aruco_det = detect_aruco_zone(frame, target_id=fsm_controller.target_zone_id or 0)
         fsm_controller.yolo_detection = yolo_det
         fsm_controller.aruco_detection = aruco_det
 
@@ -946,7 +968,7 @@ async def ws_telemetry(websocket: WebSocket) -> None:
                 if msg_type == "estop":
                     await fsm_controller.emergency_stop()
                 elif msg_type == "cmd" and msg.get("cmd"):
-                    await robot_client.send_command(str(msg["cmd"]))
+                    await api_send_cmd(CmdRequest(cmd=str(msg["cmd"])))
                 await websocket.send_json(build_status_payload())
             except asyncio.TimeoutError:
                 await websocket.send_json(build_status_payload())

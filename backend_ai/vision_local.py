@@ -727,6 +727,14 @@ class TrashObjectTracker:
             return None
 
 
+def marker_pose_ok(points, width, height):
+    # Conservative image-plane alignment gate. Range is independently checked by sonar.
+    edges = np.roll(points,-1,axis=0)-points
+    lengths = np.linalg.norm(edges,axis=1)
+    return bool(lengths.min() >= .07*min(width,height) and lengths.min() >= .65*lengths.max()
+                and abs(edges[0,1]) <= .35*lengths[0] and edges[0,0]>0)
+
+
 def detect_aruco_zone(
     frame_bgr: np.ndarray,
     target_id: int = 0,
@@ -822,6 +830,8 @@ def detect_aruco_zone(
                 "source_stream": "ARUCO",
                 "found": True,
                 "marker_id": int(target_id),
+                "detected_ids": flat_ids,
+                "pose_ok": marker_pose_ok(pts,w,h),
                 "target_type": "drop_zone",
                 "confidence": 0.99,
                 "box_2d": metrics["box_2d"],
@@ -832,7 +842,10 @@ def detect_aruco_zone(
                 "zone": metrics["zone"],
             }
 
+    station_centers = [corners[i].reshape(-1,2)[:,0].mean()/w for i,mid in enumerate(flat_ids) if mid in (0,1,2)]
     return {
+        "detected_ids": flat_ids,
+        "station_center": float(np.mean(station_centers)) if station_centers else None,
         "ok": True,
         "engine": "ARUCO_LOCAL",
         "source_stream": "ARUCO",

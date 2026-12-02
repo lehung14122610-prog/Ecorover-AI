@@ -327,7 +327,7 @@ async def test_er2_429_cooldown_and_quota_guard():
 
 
 @pytest.mark.asyncio
-async def test_hybrid_periodic_10s_nonblocking_handoff_and_skip_grab_drop():
+async def test_hybrid_periodic_10s_nonblocking_handoff_and_skip_grab_drop(tmp_path):
     """
     Kiểm tra đầy đủ luồng HYBRID định kỳ 10s bất đồng bộ:
     1. Không khóa vòng lặp OpenVINO khi ER-2 đang phản hồi chậm ở luồng nền.
@@ -442,7 +442,7 @@ async def test_hybrid_periodic_10s_nonblocking_handoff_and_skip_grab_drop():
 
     # Pha 3 nhịp 1: OpenVINO vẫn chưa thấy -> tọa độ ER-2 dẫn xe tiến thẳng 'F' lại gần (chưa đủ 10s nên 0 gọi thêm ER-2!)
     await fsm.step_once(frame)
-    assert robot.drive_state == "F"
+    assert robot.drive_state == "V"
     assert fsm.phase == FSMPhase.APPROACH_AND_GRAB
     assert er2_call_counter == 1
 
@@ -459,7 +459,7 @@ async def test_hybrid_periodic_10s_nonblocking_handoff_and_skip_grab_drop():
     # Đang ở Pha 4 (PAN_FIND_ZONE) & Pha 5 (RETURN_AND_DROP) dù đã quá 10s -> PHẢI bỏ qua lượt gọi ER-2 định kỳ!
     fsm.last_hybrid_er2_trigger_ts = time.monotonic() - 20.0
     assert fsm.maybe_trigger_periodic_er2(frame) is False
-    aruco_img = cv2.imread(str(generate_aruco_marker_png()))
+    aruco_img = cv2.imread(str(generate_aruco_marker_png(tmp_path/"paper.png",marker_id=2)))
     scene = np.full((480, 640, 3), 80, dtype=np.uint8)
     scene[180:440, 190:450] = cv2.resize(aruco_img, (260, 260))
     await fsm.step_once(scene)
@@ -541,7 +541,7 @@ async def test_hybrid_periodic_er2_simulated_429_does_not_block_openvino():
     await fsm.step_once(frame)  # Pha 2 -> Pha 3
     assert fsm.phase == FSMPhase.APPROACH_AND_GRAB
     await fsm.step_once(frame)  # Pha 3 -> OpenVINO lái tiến 'F'
-    assert robot.drive_state == "F"
+    assert robot.drive_state == "V"
     assert calls == 1  # Không dính thêm lượt gọi ER-2 nào khi đang hồi chiêu 429!
 
 
