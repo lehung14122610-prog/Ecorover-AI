@@ -3309,3 +3309,8 @@ button.ai-quota-pill.active-ambient {
 .vision-term-line.lvl-err .vt-msg {
   color: #fca5a5;
 }
+
+.rover-telemetry { display:grid; grid-template-columns:minmax(7rem,auto) minmax(0,1fr); gap:.4rem .8rem; font-size:.8rem; }
+.rover-telemetry dt { color:var(--text-secondary); }
+.rover-telemetry dd { margin:0; overflow-wrap:anywhere; font-family:var(--font-mono); }
+#lineState { letter-spacing:.15em; }

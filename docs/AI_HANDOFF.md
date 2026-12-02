@@ -15,3 +15,5 @@ M2 SHA 2d5371c. M3: both firmware sketches and wiring/bench instructions impleme
 M3 SHA 707d16a. M4 implemented SQLite outbox, replay-safe Firebase event/evidence writes and legacy score projection, member token forwarding, model retrieval and Windows launchers. 21 Python PASS / 1 model skip, 2 Worker tests PASS and start_local.bat --smoke PASS. Trained weights and approved URL/SHA still required for a full start_ai run.
 
 M4 SHA 676dcc2. M5 implemented bounded five-phase search, slow scan, fresh-target checks, calibrated-in-software pose gates and locked DICT_4X4_50 bins. Generated printable ID 1/2 assets beside the original ID 0. Python 27 PASS / 1 skip. Software drives all three cycles, rejects neighbor marker and out-of-range drop, and rejects failed G/D. Optical pose, dead reckoning and physical grip require calibration.
+
+M5 SHA 4074405. M6 cockpit now shows link, sensor validity, five line bits, pending/ACK, load/markers, provider/model/device, real quota and local queue. Browser smoke PASS in Chrome, with production network blocked: five routes, simulator ACK and ESTOP, missing quota, mobile viewport and disabled Live.

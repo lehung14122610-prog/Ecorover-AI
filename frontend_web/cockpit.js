@@ -79,16 +79,12 @@
       aiDetectionReadout: document.getElementById('aiDetectionReadout'),
       uartLogBox: document.getElementById('uartLogBox'),
       clearUartBtn: document.getElementById('clearUartBtn'),
-      secretInput: document.getElementById('secretInput'),
-      toggleSecretBtn: document.getElementById('toggleSecretBtn'),
       sessionTitleInput: document.getElementById('sessionTitleInput'),
       newSessionBtn: document.getElementById('newSessionBtn'),
       activeSessionBadge: document.getElementById('activeSessionBadge'),
       statItemsVal: document.getElementById('statItemsVal'),
       statPlasticVal: document.getElementById('statPlasticVal'),
       statCo2Val: document.getElementById('statCo2Val'),
-      wasteTypeSelect: document.getElementById('wasteTypeSelect'),
-      captureLogBtn: document.getElementById('captureLogBtn'),
       capturePreviewBox: document.getElementById('capturePreviewBox'),
       cloudToast: document.getElementById('cloudToast'),
       resetDemoBtn: document.getElementById('resetDemoBtn')
@@ -219,12 +215,12 @@
 
     if (quota) {
       if (els.aiQuotaBadge) {
-        els.aiQuotaBadge.textContent = `${quota.calls_used || 0}/${quota.max_calls || 40}`;
+        els.aiQuotaBadge.textContent = `${quota.calls_used ?? "—"}/${quota.max_calls ?? 200}`;
       }
       if (typeof quota.er2_cooldown_until === 'number') {
         state.er2CooldownUntil = quota.er2_cooldown_until;
       }
-      renderEr2CooldownBadge(quota.calls_used || 0, quota.max_calls || 40);
+      renderEr2CooldownBadge(quota.calls_used ?? "—", quota.max_calls ?? 200);
     }
   }
 
@@ -233,11 +229,11 @@
     const rem = Math.max(0, Math.ceil(state.er2CooldownUntil - Date.now() / 1000));
     if (rem > 0) {
       els.er2StreamPill.className = 'stream-badge stream-er2 cooldown';
-      els.er2StreamPill.textContent = `🟠 ${i18n().t('er2StreamCooldown')}: ${rem}s (429)`;
+      els.er2StreamPill.textContent = `🟠 ${i18n().t('er2StreamCooldown')}: ${rem}s`;
     } else {
       els.er2StreamPill.className = 'stream-badge stream-er2';
-      const usedTxt = callsUsed !== undefined ? ` (${callsUsed}/${maxCalls || 40})` : '';
-      els.er2StreamPill.textContent = `🔵 ${i18n().t('er2StreamReady')}${usedTxt}`;
+      const usedTxt = callsUsed !== undefined ? ` (${callsUsed}/${maxCalls || 200})` : '';
+      els.er2StreamPill.textContent = callsUsed === '—' ? 'ER-2 —' : `ER-2${usedTxt}`;
     }
   }
 
@@ -252,7 +248,7 @@
     if (els.aiTermStatusBadge) {
       const ovFps = localVision ? `${Math.round(Number(localVision.yolo_fps || 0))} FPS` : '-- FPS';
       const ovDev = localVision && localVision.device_code && localVision.device_code !== 'cpu' ? 'iGPU' : 'CPU';
-      let er2Status = 'ER-2 sẵn sàng';
+      let er2Status = fsm?.active_engine || '—';
       if (quota && Number(quota.er2_429_cooldown_sec || 0) > 0) {
         er2Status = `ER-2 429 (${Math.ceil(quota.er2_429_cooldown_sec)}s)`;
       } else if (fsm && fsm.hybrid_er2_in_flight) {
@@ -343,34 +339,10 @@
         : 'btn btn-primary';
     }
 
-    if (els.toggleLiveSessionBtn) {
-      const liveBtnKey = state.liveSessionActive ? 'btnLiveSessionOff' : 'btnLiveSessionOn';
-      els.toggleLiveSessionBtn.setAttribute('data-i18n', liveBtnKey);
-      els.toggleLiveSessionBtn.textContent = i18n().t(liveBtnKey);
-      els.toggleLiveSessionBtn.className = state.liveSessionActive
-        ? 'btn btn-danger-outline'
-        : 'btn btn-violet';
-    }
-
-    if (els.liveSessionStatusPill && els.liveSessionStatsText) {
-      const streaming = Boolean(liveSess.active && liveSess.status === 'STREAMING');
-      const isErr = liveSess.status === 'ERROR';
-      els.liveSessionStatusPill.className = streaming
-        ? 'ai-live-pill streaming'
-        : isErr
-          ? 'ai-live-pill error'
-          : 'ai-live-pill';
-      if (liveSess.status && liveSess.status !== 'IDLE') {
-        els.liveSessionStatusPill.removeAttribute('data-i18n');
-        els.liveSessionStatusPill.textContent = `LIVE: ${liveSess.status}`;
-      } else {
-        els.liveSessionStatusPill.setAttribute('data-i18n', 'liveSessionIdle');
-        els.liveSessionStatusPill.textContent = i18n().t('liveSessionIdle');
-      }
-      els.liveSessionStatsText.textContent =
-        `${liveSess.frames_sent || 0} frames • ${liveSess.tool_calls_count || 0} tools`;
-    }
-
+    els.toggleLiveSessionBtn.disabled=true;
+    els.liveSessionStatusPill.textContent=i18n().t('liveDisabled');
+    els.liveSessionStatusPill.setAttribute('data-i18n','liveDisabled');
+    els.liveSessionStatsText.textContent='';
     if (fsm.active_engine && els.aiEngineSelect && document.activeElement !== els.aiEngineSelect) {
       els.aiEngineSelect.value = fsm.active_engine;
     }
@@ -410,9 +382,31 @@
       }
     }
 
-    if (fsm.last_cloud_sync && fsm.last_cloud_sync.ok) {
+    if (fsm.last_cloud_sync?.status === "delivered" && state.lastCloudEvent !== fsm.last_cloud_sync.event_id) {
+      state.lastCloudEvent=fsm.last_cloud_sync.event_id;
       syncLiveSummaryInitial();
     }
+  }
+
+  function renderTelemetry(data) {
+    const set = (id,text) => { document.getElementById(id).textContent=text; };
+    const r=data?.robot, f=data?.fsm;
+    if (!r || !f) {
+      for (const id of ['roverLink','frameSource','commandState','lineState','sonarState','sortingState','observedMarker','cloudModel','syncQueue']) set(id,'—');
+      return;
+    }
+    const recent=(r.recent_uart || []).find(e=>!['Q','T','H'].includes(e.cmd));
+    const command=r.pending || recent;
+    set('roverLink',[r.mode,r.network,r.esp32_ip,r.mode==='ESP32_HTTP' && !r.connected ? i18n().t('linkOffline') : '',r.safety_blocked ? i18n().t('safetyBlocked') : ''].filter(Boolean).join(' · '));
+    set('frameSource',[data.camera?.source,data.camera?.using_synthetic ? 'SIMULATOR' : data.camera?.fresh ? 'LIVE' : '—'].join(' · '));
+    set('lineState',r.line ? [...r.line].map(bit=>bit==='1'?'●':'○').join(' ') : '—');
+    document.getElementById('lineState').setAttribute('aria-label',r.line || '—');
+    set('sonarState',r.distance_cm == null ? r.distance_status : r.distance_cm+' cm');
+    set('commandState',command ? [command.cmd,command.status,command.reply].filter(Boolean).join(' · ') : '—');
+    set('sortingState',(f.carried_type || '—')+' / '+(f.target_zone_id ?? '—'));
+    set('observedMarker',[(f.detected_ids || []).join(', ') || '—', f.last_drop ? f.last_drop.reply+' #'+f.last_drop.marker_id : '—'].join(' / '));
+    set('cloudModel',[f.active_engine,data.ai_quota?.provider,data.ai_quota?.model,data.local_vision?.device].filter(Boolean).join(' · '));
+    set('syncQueue',String(data.sync_queue ?? '—'));
   }
 
   function connectBackendAiWebSocket() {
@@ -434,11 +428,13 @@
       aiWs.onmessage = (ev) => {
         try {
           const data = JSON.parse(ev.data);
+          renderTelemetry(data);
           updateFsmUi(data.fsm, data.ai_quota, data.robot, data.local_vision, data.ai_events);
         } catch {}
       };
       aiWs.onclose = () => {
         state.espConnected = false;
+        renderTelemetry(null);
         setAiOnlineBadge(false);
         clearTimeout(aiReconnectTimer);
         aiReconnectTimer = setTimeout(connectBackendAiWebSocket, 4000);
@@ -718,6 +714,7 @@
     els.toggleAutoHuntBtn.disabled = true;
     try {
       const nextEnable = !state.autoHuntRunning;
+    if (nextEnable && state.robotMode==="ESP32_HTTP" && !["backend_ai","esp32"].includes(state.videoSource)) return setToast(i18n().t("needRoverView"),true);
       const engine = els.aiEngineSelect.value;
       const prompt = (els.aiPromptInput.value || '').trim();
       const res = await fetch(`${state.aiBase}/api/auto-hunt`, {
@@ -881,52 +878,6 @@
     }
 
     requestAnimationFrame(drawFrame);
-  }
-
-  function captureCompressedJpeg320x240() {
-    const offCanvas = document.createElement('canvas');
-    offCanvas.width = 320;
-    offCanvas.height = 240;
-    const ctx = offCanvas.getContext('2d');
-
-    let drawn = false;
-    try {
-      if (state.videoSource === 'webcam' && !els.webcamVideo.hidden && els.webcamVideo.videoWidth) {
-        ctx.drawImage(els.webcamVideo, 0, 0, 320, 240);
-        drawn = true;
-      } else if (
-        state.videoSource === 'backend_ai' &&
-        els.aiStreamImg &&
-        !els.aiStreamImg.hidden &&
-        els.aiStreamImg.naturalWidth
-      ) {
-        ctx.drawImage(els.aiStreamImg, 0, 0, 320, 240);
-        offCanvas.toDataURL('image/jpeg', 0.7);
-        drawn = true;
-      } else if (
-        state.videoSource === 'esp32' &&
-        !els.espStreamImg.hidden &&
-        els.espStreamImg.naturalWidth
-      ) {
-        ctx.drawImage(els.espStreamImg, 0, 0, 320, 240);
-        offCanvas.toDataURL('image/jpeg', 0.7);
-        drawn = true;
-      }
-    } catch {
-      drawn = false;
-    }
-
-    if (!drawn) {
-      ctx.drawImage(els.mockCanvas, 0, 0, 320, 240);
-    }
-
-    let quality = 0.74;
-    let dataUrl = offCanvas.toDataURL('image/jpeg', quality);
-    while (new TextEncoder().encode(dataUrl).byteLength > 145 * 1024 && quality > 0.3) {
-      quality -= 0.12;
-      dataUrl = offCanvas.toDataURL('image/jpeg', quality);
-    }
-    return dataUrl;
   }
 
   async function getWriteHeadersOrWarn() {
@@ -1175,7 +1126,7 @@
     bindEvents();
     updateGoogleAuthBanner();
     startMockSimulation();
-    appendUartLog('S', 'Watchdog Ready 500ms');
+    appendUartLog('—', 'SIMULATOR');
     resolveApiEndpoint();
     connectBackendAiWebSocket();
     setInterval(() => {

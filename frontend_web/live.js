@@ -192,13 +192,13 @@
 
     els.evidenceGrid.innerHTML = list
       .map((item, idx) => {
-        const label = getCategoryLabel(item.waste_type);
+        const label = (item.source === "SIMULATOR" ? "SIMULATOR · " : "") + getCategoryLabel(item.waste_type);
         const timeStr = item.created_at
           ? new Date(item.created_at).toLocaleTimeString(isEn ? 'en-US' : 'vi-VN')
           : '--:--';
         const confPct = Math.round(Number(item.confidence || 0.95) * 100);
         const imgSrc =
-          item.image_base64 && item.image_base64.startsWith('data:image/')
+          typeof item.image_base64 === 'string' && /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(item.image_base64)
             ? item.image_base64
             : './favicon.svg';
         const noteHtml = item.note
@@ -241,9 +241,10 @@
       if (data && data.ok) {
         liveState.summary = data.summary || liveState.summary;
         liveState.logs = Array.isArray(data.recent_logs) ? data.recent_logs.slice(0, 20) : [];
+        updateConnBadge('fallback');
         renderAll();
       }
-    } catch {}
+    } catch { updateConnBadge('init'); }
   }
 
   function activateRestFallback() {

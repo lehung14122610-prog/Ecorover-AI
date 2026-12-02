@@ -208,12 +208,12 @@
               <option value="HYBRID" selected data-i18n="optEngineHybrid">⚡ Hybrid (Song song)</option>
               <option value="OFFLINE_YOLO">OFFLINE_YOLO</option>
               <option value="ER2_SNAPSHOT">ER2_SNAPSHOT</option>
-              <option value="ER2_LIVE">ER2_LIVE</option>
+              <option disabled value="ER2_LIVE">ER2_LIVE</option>
             </select>
             <button type="button" id="toggleAmbientBtn" class="ai-quota-pill" data-i18n="btnAmbientBoxes">
               👁 Khung mờ YOLO
             </button>
-            <span id="aiQuotaBadge" class="ai-quota-pill">0/40</span>
+            <span id="aiQuotaBadge" class="ai-quota-pill">—/200</span>
           </div>
         </div>
 
@@ -223,7 +223,7 @@
             YOLO: Đang kiểm tra...
           </span>
           <span id="er2StreamPill" class="stream-badge stream-er2">
-            ER-2: Sẵn sàng (0/40)
+            ER-2 —
           </span>
         </div>
 
@@ -255,7 +255,7 @@
           <button type="button" id="testSingleFrameBtn" class="btn btn-glass" data-i18n="btnTestAiFrame">
             🔍 Soi thử 1 khung hình
           </button>
-          <button type="button" id="toggleLiveSessionBtn" class="btn btn-violet" data-i18n="btnLiveSessionOn">
+          <button type="button" disabled id="toggleLiveSessionBtn" class="btn btn-violet" data-i18n="btnLiveSessionOn">
             ⚡ Mở Live Session
           </button>
           <button type="button" id="toggleAutoHuntBtn" class="btn btn-primary ai-btn-autohunt" data-i18n="btnAutoHuntOn">
@@ -272,6 +272,16 @@
           Chưa chạy AI — Bật start_ai.bat rồi bấm "Soi thử 1 khung hình" hoặc Tự hành.
         </div>
       </div>
+
+      <dl class="rover-telemetry">
+        <dt data-i18n="roverLink">Kết nối robot</dt><dd id="roverLink">—</dd>
+        <dt data-i18n="frameSource">Camera</dt><dd id="frameSource">—</dd>
+        <dt data-i18n="commandState">Lệnh / ACK</dt><dd id="commandState">—</dd>
+        <dt data-i18n="lineState">Dò line / sonar</dt><dd><span id="lineState">—</span> · <span id="sonarState">—</span></dd>
+        <dt data-i18n="sortingState">Rác / marker đích</dt><dd id="sortingState">—</dd>
+        <dt data-i18n="observedMarker">Marker quan sát / lần thả</dt><dd id="observedMarker">—</dd>
+        <dt>AI</dt><dd id="cloudModel">—</dd>
+      </dl>
 
       <!-- Nhật ký UART -->
       <div class="uart-wrap">
@@ -295,11 +305,6 @@
       <div id="cockpitGoogleAuthBanner" class="cockpit-auth-banner" hidden>
         <span>✓ <strong id="cockpitAuthRoleText">Google Auth Ready</strong></span>
         <span style="font-family: var(--font-mono); font-size: 10.5px;">JWT AUTO</span>
-      </div>
-
-      <!-- Ô nhập x-ecorover-secret (Dự phòng / Khóa thủ công) -->
-      <div class="field-group">
-
       </div>
 
       <!-- Tạo phiên nhiệm vụ -->
@@ -341,32 +346,10 @@
         </div>
       </div>
 
-      <!-- Phân loại & Chụp ảnh 320x240 JPEG Base64 -->
       <div class="field-group">
-        <label for="wasteTypeSelect" class="field-label" data-i18n="wasteTypeLabel">
-          Phân loại vật thể thu gom
-        </label>
-        <select id="wasteTypeSelect" class="select-sm">
-          <option value="plastic_bottle" data-i18n="optPlasticBottle">
-            Chai nhựa PET (+18g nhựa / +27g CO₂)
-          </option>
-          <option value="plastic_cup" data-i18n="optPlasticCup">
-            Ly / Hộp nhựa (+18g nhựa / +27g CO₂)
-          </option>
-          <option value="aluminum_can" data-i18n="optAluminumCan">
-            Lon nhôm tái chế (+15g nhôm / +27g CO₂)
-          </option>
-          <option value="paper" data-i18n="optPaper">
-            Giấy / Bìa carton (+5g giấy / +7.5g CO₂)
-          </option>
-          <option value="other" data-i18n="optOther">
-            Rác tái chế khác (+18g nhựa / +27g CO₂)
-          </option>
-        </select>
+        <span class="field-label" data-i18n="syncQueue">Hàng đợi đồng bộ</span>
+        <output id="syncQueue">—</output>
       </div>
-
-
-
       <!-- Hộp xem trước ảnh nén 320x240 -->
       <div id="capturePreviewBox" class="capture-preview-box">
         <span style="font-size: 11.5px; color: var(--text-muted); text-align: center;" data-i18n="previewEmpty">

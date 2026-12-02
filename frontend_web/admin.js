@@ -24,8 +24,6 @@
     preassigned: [],
     recentLogs: [],
     auditLogs: [],
-    aiKeys: [],
-    aiKeysSummary: null,
     summary: { total_items: 0 },
     editingUser: null
   };
@@ -123,8 +121,6 @@
       state.summary = data.summary || { total_items: 0 };
       state.recentLogs = data.recent_logs || [];
       state.auditLogs = data.audit_logs || [];
-      state.aiKeys = data.ai_keys || [];
-      state.aiKeysSummary = data.ai_keys_summary || null;
       renderAll();
     } catch (err) {
       state.users = [user];
