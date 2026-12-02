@@ -9,3 +9,5 @@ Initial review covered the tracked tree, both reachable revisions, client/Worker
 Milestone 1 software validation: signed JWT and parallel quota integration test PASS, Python suite 11 PASS / 1 skipped (trained model). Real Firebase Rules and Cloudflare runtime deployment NOT RUN. Files by milestone: git show --stat for each integration commit.
 
 M2 implemented in robot_client.py, robot_config.py, main.py, autonomous_fsm.py, cockpit UI and test_transport.py. 19 Python PASS, one model-dependent skip; simulator, invalid/empty ACK, Wi-Fi/HTTP/timeouts, late moves after STOP and stale frame covered. Hardware required. M1 SHA 2a03fbd.
+
+M2 SHA 2d5371c. M3: both firmware sketches and wiring/bench instructions implemented. Arduino CLI PASS for arduino:avr:nano (6826 B flash, 473 B static RAM) and esp32:esp32:esp32cam core 3.3.5 (1070323 B flash, 57812 B static RAM). Timing/voltage/mechanics HARDWARE REQUIRED. Toolchain staged outside the checkout.
