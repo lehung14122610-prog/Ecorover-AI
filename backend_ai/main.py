@@ -17,6 +17,7 @@ import time
 from typing import Any
 
 import cv2
+import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -31,6 +32,7 @@ from autonomous_fsm import AutonomousFSM, FSMPhase
 from cloud_sync import CloudSyncClient
 from gemini_er2 import GeminiER2Engine
 from generate_aruco import generate_aruco_marker_png
+from robot_config import rover_ip, video_source as configured_video
 from robot_client import RobotClient
 from vision_local import LocalVisionEngine, box_iou_1000, detect_aruco_zone
 
@@ -42,6 +44,7 @@ class CameraStream:
         self.raw_source = str(source).strip()
         self.cap: cv2.VideoCapture | None = None
         self.using_synthetic: bool = False
+        self.received_at = 0.0
         self.lock = threading.Lock()
         self.latest_frame: np.ndarray | None = None
         self.running = False
@@ -140,28 +143,30 @@ class CameraStream:
                     frame = cv2.resize(frame, (640, 480), interpolation=cv2.INTER_AREA)
                 with self.lock:
                     self.latest_frame = frame
+                    self.received_at = time.monotonic()
             else:
                 fail_streak += 1
-                if fail_streak >= 8:
+                if fail_streak >= 1:
                     self.using_synthetic = True
                 time.sleep(0.05)
             time.sleep(0.025)
+        cap.release()
 
-    def get_frame(self, cam_angle: int = 90, show_aruco: bool = False) -> np.ndarray:
+    def fresh(self):
+        return not self.using_synthetic and self.latest_frame is not None and time.monotonic()-self.received_at < 0.75
+
+    def get_frame(self, cam_angle: int = 90, show_aruco: bool = False, physical: bool = False) -> np.ndarray:
         with self.lock:
-            if not self.using_synthetic and self.latest_frame is not None:
+            if self.fresh():
                 return self.latest_frame.copy()
+        if physical:
+            raise RuntimeError("Camera unavailable or stale")
         self.using_synthetic = True
         return self.generate_synthetic_frame(cam_angle=cam_angle, show_aruco=show_aruco)
 
     def stop(self) -> None:
         self.running = False
-        if self.cap is not None:
-            try:
-                self.cap.release()
-            except Exception:
-                pass
-            self.cap = None
+        # The capture thread owns the OpenCV handle, including release.
 
 
 def draw_hud_overlay(
@@ -402,8 +407,10 @@ class TelemetryHub:
 
 
 # Khởi tạo các thành phần lõi (mặc định HYBRID)
-camera_stream = CameraStream(os.getenv("VIDEO_SOURCE", "0"))
 robot_client = RobotClient()
+camera_stream = CameraStream(configured_video(robot_client.mode, robot_client.esp32_ip))
+robot_client.camera_ready = lambda: camera_stream.fresh()
+_connection_lock = asyncio.Lock()
 gemini_engine = GeminiER2Engine()
 local_vision = LocalVisionEngine()
 cloud_sync = CloudSyncClient()
@@ -417,7 +424,7 @@ _last_mjpeg_ts: float = 0.0
 
 def get_current_raw_frame() -> np.ndarray:
     want_aruco = fsm_controller.phase in (FSMPhase.PAN_FIND_ZONE, FSMPhase.RETURN_AND_DROP)
-    return camera_stream.get_frame(cam_angle=robot_client.cam_angle, show_aruco=want_aruco)
+    return camera_stream.get_frame(cam_angle=robot_client.cam_angle, show_aruco=want_aruco, physical=robot_client.mode=="ESP32_HTTP")
 
 
 def _background_offline_vision_loop() -> None:
@@ -454,7 +461,7 @@ def build_status_payload() -> dict[str, Any]:
         "fsm": fsm_controller.get_state(),
         "ai_quota": gemini_engine.get_quota_state(),
         "camera": {
-            "source": camera_stream.raw_source,
+            "source": camera_stream.raw_source, "fresh": camera_stream.fresh(),
             "using_synthetic": camera_stream.using_synthetic,
         },
         "local_vision": vis_health,
@@ -493,10 +500,27 @@ async def _hybrid_preview_er2_scheduler() -> None:
                 and (time.time() - _last_mjpeg_ts) <= 3.0
                 and local_vision.yolo_status == "READY"
             ):
+                if robot_client.mode == "ESP32_HTTP" and not camera_stream.fresh():
+                    continue
                 raw = get_current_raw_frame()
                 fsm_controller.maybe_trigger_periodic_er2(raw, active_det=fsm_controller.yolo_detection)
     except asyncio.CancelledError:
         pass
+
+
+async def monitor_robot():
+    while True:
+        await asyncio.sleep(0.15)
+        if robot_client.mode != "ESP32_HTTP" or not robot_client.connected or robot_client.latched:
+            continue
+        if not camera_stream.fresh():
+            await fsm_controller.emergency_stop()
+            continue
+        for cmd in ("Q","T"):
+            entry = await robot_client.send_command(cmd)
+            if not entry["ok"] or (cmd == "T" and robot_client.line != "00000"):
+                await fsm_controller.emergency_stop()
+                break
 
 
 @asynccontextmanager
@@ -510,7 +534,10 @@ async def lifespan(_app: FastAPI):
     _bg_vision_thread = threading.Thread(target=_background_offline_vision_loop, daemon=True)
     _bg_vision_thread.start()
     _hybrid_preview_task = asyncio.create_task(_hybrid_preview_er2_scheduler())
+    monitor = asyncio.create_task(monitor_robot())
     yield
+    monitor.cancel()
+    await asyncio.gather(monitor, return_exceptions=True)
     if _hybrid_preview_task and not _hybrid_preview_task.done():
         _hybrid_preview_task.cancel()
         try:
@@ -530,7 +557,7 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["http://localhost:5500", "http://127.0.0.1:5500"],
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -584,16 +611,57 @@ async def api_clear_ai_events() -> dict[str, Any]:
     return {"ok": True, "ai_events": fsm_controller.get_ai_events(50)}
 
 
+class ConnectRequest(BaseModel):
+    esp32_ip: str | None = None
+
+
+@app.post("/api/robot/connect")
+async def connect_robot(req: ConnectRequest):
+    global camera_stream
+    async with _connection_lock:
+        if robot_client.mode == "SIMULATOR":
+            if req.esp32_ip:
+                raise HTTPException(409,"Set ROBOT_MODE=ESP32_HTTP to connect hardware")
+            robot_client.latched = False
+            return {"ok":True, "robot":robot_client.get_state()}
+        try:
+            ip = rover_ip(req.esp32_ip or robot_client.esp32_ip)
+            was_connected = robot_client.connected
+            previous = await fsm_controller.emergency_stop()
+            if was_connected and not previous["ok"]:
+                raise ValueError("Previous rover STOP unconfirmed")
+            robot_client.esp32_ip = ip
+            source = configured_video(robot_client.mode,ip)
+            if camera_stream.raw_source != source or not camera_stream.fresh():
+                camera_stream.stop()
+                camera_stream = CameraStream(source)
+                camera_stream.start()
+                for _ in range(40):
+                    if camera_stream.fresh(): break
+                    await asyncio.sleep(.075)
+            if not camera_stream.fresh():
+                raise ValueError("Waiting for live ESP32 camera")
+            entry = await robot_client.connect()
+            for cmd in ("Q","T"):
+                if entry["ok"]: entry = await robot_client.send_command(cmd)
+            if not entry["ok"] or not robot_client.sensors_ok():
+                await robot_client.emergency_stop()
+                raise ValueError("STOP or sensor check failed")
+            return {"ok":True,"robot":robot_client.get_state()}
+        except (ValueError, OSError, httpx.HTTPError) as exc:
+            raise HTTPException(503, "Rover connection failed") from exc
+
+
 @app.post("/api/cmd")
 async def api_send_cmd(req: CmdRequest) -> dict[str, Any]:
-    if req.mode:
-        robot_client.set_mode(req.mode, req.esp32_ip)
+    if req.mode and req.mode != robot_client.mode:
+        raise HTTPException(409, "Use configured ROBOT_MODE")
     try:
         entry = await robot_client.send_command(req.cmd)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     await broadcast_current_status()
-    return {"ok": True, "entry": entry, "robot": robot_client.get_state()}
+    return {"ok": entry["ok"], "entry": entry, "robot": robot_client.get_state()}
 
 
 @app.post("/api/engine")
@@ -669,6 +737,9 @@ async def api_auto_hunt(req: AutoHuntRequest) -> dict[str, Any]:
         fsm_controller.set_prompt(req.prompt)
 
     if req.enable:
+        if robot_client.mode == "ESP32_HTTP" and (robot_client.get_state()["safety_blocked"] or local_vision.yolo_status != "READY"):
+            raise HTTPException(409,"Robot, camera, sensors and trained model must be ready")
+        if robot_client.mode == "SIMULATOR": robot_client.latched = False
         state = await fsm_controller.start(
             frame_provider=get_current_raw_frame,
             continuous=req.continuous,
@@ -804,7 +875,11 @@ def _mjpeg_generator():
     global _last_mjpeg_ts
     while True:
         _last_mjpeg_ts = time.time()
-        raw = get_current_raw_frame()
+        try:
+            raw = get_current_raw_frame()
+        except RuntimeError:
+            time.sleep(.1)
+            continue
         hud = draw_hud_overlay(raw, fsm_controller, robot_client, gemini_engine, local_vision)
         ok, encoded = cv2.imencode(".jpg", hud, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
         if ok:
@@ -830,6 +905,9 @@ async def video_feed() -> StreamingResponse:
 
 @app.websocket("/ws/telemetry")
 async def ws_telemetry(websocket: WebSocket) -> None:
+    if websocket.headers.get("origin") not in (None,"http://localhost:5500","http://127.0.0.1:5500"):
+        await websocket.close(code=1008)
+        return
     await ws_hub.connect(websocket)
     try:
         await websocket.send_json(build_status_payload())
@@ -855,7 +933,7 @@ if __name__ == "__main__":
 
     uvicorn.run(
         "main:app",
-        host=os.getenv("BACKEND_HOST", "0.0.0.0"),
+        host="127.0.0.1",
         port=int(os.getenv("BACKEND_PORT", "8000")),
         reload=False,
     )

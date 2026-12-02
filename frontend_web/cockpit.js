@@ -20,7 +20,7 @@
     lastBackendUartTs: 0,
     lastAiEventId: 0,
     videoSource: 'mock', // 'mock' | 'webcam' | 'esp32' | 'backend_ai'
-    espIp: '192.168.4.1',
+    espIp: '', robotMode:'SIMULATOR',
     espConnected: false,
     driveCmd: 'S',
     clawClosed: false,
@@ -162,13 +162,8 @@
       now.toTimeString().slice(0, 8) + '.' + String(now.getMilliseconds()).padStart(3, '0');
     const line = document.createElement('div');
     line.className = 'uart-line';
-    const modeTag =
-      state.videoSource === 'backend_ai'
-        ? 'AI:8000'
-        : state.videoSource === 'esp32' && state.espConnected
-          ? 'ESP32'
-          : 'SIM';
-    line.innerHTML = `<span class="uart-time">${ts}</span><span class="uart-cmd">TX &rarr; ${cmd}\\n</span><span class="uart-meta">[${modeTag}${note ? ' • ' + note : ''}]</span>`;
+    const modeTag = state.videoSource === 'mock' ? 'SIMULATOR' : state.robotMode;
+    line.textContent = `${ts}  ${cmd}  [${modeTag}] ${note}`;
     els.uartLogBox.prepend(line);
     while (els.uartLogBox.children.length > 80) {
       els.uartLogBox.removeChild(els.uartLogBox.lastChild);
@@ -317,11 +312,16 @@
     renderAiVisionTerminal(aiEvents, fsm, localVision, quota);
 
     if (robot) {
+      state.robotMode = robot.mode;
+      state.espConnected = robot.connected === true;
+      state.espIp = robot.esp32_ip;
+      if (document.activeElement !== els.espIpInput && !els.espIpInput.value) els.espIpInput.value = robot.esp32_ip;
+      if (state.videoSource !== 'mock') updateDriveBadge(robot.drive_state);
       if (typeof robot.cam_angle === 'number' && state.videoSource === 'backend_ai') {
         setCamAngleUI(robot.cam_angle, false);
       }
-      if (typeof robot.distance_cm === 'number' && state.videoSource === 'backend_ai') {
-        els.hudSonarVal.textContent = `${Math.round(robot.distance_cm)} cm`;
+      if (state.videoSource !== 'mock') {
+        els.hudSonarVal.textContent = robot.distance_cm == null ? robot.distance_status : `${Math.round(robot.distance_cm)} cm`;
       }
       if (robot.last_ts && robot.last_ts > state.lastBackendUartTs) {
         state.lastBackendUartTs = robot.last_ts;
@@ -438,6 +438,7 @@
         } catch {}
       };
       aiWs.onclose = () => {
+        state.espConnected = false;
         setAiOnlineBadge(false);
         clearTimeout(aiReconnectTimer);
         aiReconnectTimer = setTimeout(connectBackendAiWebSocket, 4000);
@@ -456,10 +457,20 @@
     const cmd = String(rawCmd || '').trim();
     if (!cmd) return;
 
-    if (cmd === 'S' && state.aiOnline) {
-      fetch(`${state.aiBase}/api/emergency-stop`, { method: 'POST' }).catch(() => {});
+    if (state.videoSource !== 'mock' || (cmd === 'S' && state.robotMode === 'ESP32_HTTP')) {
+      if (!state.aiOnline) return appendUartLog(cmd, 'Backend offline');
+      clearTimeout(sliderTimer);
+      appendUartLog(cmd, 'pending');
+      try {
+        const res = await fetch(state.aiBase + (cmd === 'S' ? '/api/emergency-stop' : '/api/cmd'), {
+          method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd})
+        });
+        const data = await res.json();
+        appendUartLog(cmd, data.entry?.reply || data.robot_reply || 'failed');
+        if (data.ok && data.robot) updateFsmUi(null,null,data.robot,null,[]);
+      } catch { appendUartLog(cmd,'failed'); }
+      return;
     }
-
     if (['F', 'B', 'L', 'R', 'S'].includes(cmd)) {
       state.driveCmd = cmd;
       updateDriveBadge(cmd);
@@ -483,45 +494,7 @@
       els.hudSonarVal.textContent = `${state.sonarCm} cm`;
     }
 
-    if (state.aiOnline && cmd !== 'S') {
-      try {
-        const res = await fetch(`${state.aiBase}/api/cmd`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ cmd })
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (data.entry && data.entry.timestamp) {
-            state.lastBackendUartTs = data.entry.timestamp;
-          }
-          appendUartLog(cmd, data.entry ? data.entry.reply : 'AI_OK');
-          return;
-        }
-      } catch {}
-    }
-
-    let transportNote = '';
-    if (state.videoSource === 'esp32' || state.espConnected) {
-      const ip = (els.espIpInput.value || state.espIp).trim();
-      if (ip) {
-        try {
-          const ctrl = new AbortController();
-          const tId = setTimeout(() => ctrl.abort(), 1200);
-          await fetch(`http://${ip}/cmd?c=${encodeURIComponent(cmd)}`, {
-            method: 'GET',
-            mode: 'no-cors',
-            signal: ctrl.signal
-          });
-          clearTimeout(tId);
-          transportNote = `HTTP ${ip}`;
-        } catch {
-          transportNote = 'ESP32 timeout';
-        }
-      }
-    }
-
-    appendUartLog(cmd, transportNote);
+    appendUartLog(cmd,'SIMULATOR');
   }
 
   function setCamAngleUI(deg, emitCommand = true) {
@@ -570,10 +543,8 @@
         state.videoSource = 'mock';
       }
     } else if (source === 'esp32') {
-      const ip = (els.espIpInput.value || '192.168.4.1').trim();
-      state.espIp = ip;
-      state.espConnected = true;
-      els.espStreamImg.src = `http://${ip}:81/stream`;
+      if (!state.espConnected) { setToast('ESP32 offline',true); return; }
+      els.espStreamImg.src = `http://${state.espIp}:81/stream`;
       state.videoSource = 'esp32';
     } else if (source === 'backend_ai') {
       els.aiStreamImg.src = `${state.aiBase}/video_feed?t=${Date.now()}`;
@@ -797,7 +768,7 @@
         state.worldYaw += 2.2;
       }
 
-      if (state.simTick % 12 === 0 && state.videoSource !== 'backend_ai') {
+      if (state.simTick % 12 === 0 && state.videoSource === 'mock') {
         els.hudSonarVal.textContent = `${Math.round(state.sonarCm)} cm`;
       }
 
@@ -1130,8 +1101,16 @@
       });
     });
 
-    els.connectEspBtn.addEventListener('click', () => {
-      switchVideoSource('esp32');
+    els.connectEspBtn.addEventListener('click', async () => {
+      try {
+        const res=await fetch(state.aiBase + '/api/robot/connect',{method:'POST',
+          headers:{'Content-Type':'application/json'},body:JSON.stringify({esp32_ip:els.espIpInput.value || null})});
+        const data=await res.json();
+        if (!data.ok) throw Error(data.detail || 'Connection failed');
+        state.espIp=data.robot.esp32_ip;
+        state.espConnected=data.robot.connected;
+        if (state.espConnected) switchVideoSource('esp32');
+      } catch (err) { setToast(err.message,true); }
     });
 
     document.querySelectorAll('.key-btn[data-cmd]').forEach((btn) => {

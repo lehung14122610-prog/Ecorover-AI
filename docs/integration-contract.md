@@ -3,3 +3,7 @@
 Gemini traffic terminates at the Worker. Each verified team member uses a server-assigned project, rate budget and session. Live streaming requires a separately supported proxy. Robot telemetry and autonomy must distinguish simulation, actual ACKs and unknown sensor state. Physical collection events originate after a validated drop. Hardware verification is separate from software regression tests.
 
 See [Worker configuration and HTTP contract](worker-provisioning.md). The legacy lease and admin key mutation routes have been removed.
+
+ESP32_HTTP gets its address from robot_config.py (AP/STA profile, optional ESP32_IP or explicit Cockpit Connect). ESP camera stream is always on that rover at :81/stream. POST /api/robot/connect requires fresh video, health protocol=1, real STOP, distance and five clear line bits. Hardware motion requires fresh frames and sensors. Change ROBOT_MODE and restart to switch simulator/hardware. Emergency stop latches hardware until explicit reconnect.
+
+Bridge /cmd accepts c, seq, epoch. GET /health returns protocol, network, epoch. /cmd or /result returns 202 while the correlated Nano reply is pending; final HTTP 200 contains the exact reply and X-Rover-Seq / X-Rover-Epoch. STOP preempts, changes epoch and invalidates queued movement. Firmware must reject out-of-order requests and discard late UART replies. V = slow forward, H = heartbeat, T = LINE:00000..11111, Q = DIST:2..400. Sensor failure is ERR, never zero.

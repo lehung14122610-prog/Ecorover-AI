@@ -655,13 +655,23 @@ class AutonomousFSM:
         self.last_detection = aruco_det
         return aruco_det
 
+    async def _command(self, cmd):
+        entry = await self.robot.send_command(cmd)
+        if not entry["ok"]:
+            self.running = False
+            self.phase = FSMPhase.EMERGENCY_STOP
+            raise RuntimeError("Command failed: " + entry["reply"])
+        return entry
+
     async def step_once(
         self,
         frame_bgr: np.ndarray,
         detection_override: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Thực thi đúng 1 nhịp suy luận & điều khiển của máy trạng thái 5 pha."""
-        if self.phase in (FSMPhase.IDLE, FSMPhase.EMERGENCY_STOP):
+        if self.phase == FSMPhase.EMERGENCY_STOP:
+            return self.get_state()
+        if self.phase == FSMPhase.IDLE:
             self.phase = FSMPhase.PAN_SCAN_TRASH
 
         # PHA 1: PAN_SCAN_TRASH
@@ -688,7 +698,7 @@ class AutonomousFSM:
             else:
                 angle = SCAN_ANGLES[self.scan_idx % len(SCAN_ANGLES)]
                 self.scan_idx += 1
-                await self.robot.send_command(f"P{angle}")
+                await self._command(f"P{angle}")
                 cd = self.gemini.get_er2_cooldown_remaining()
                 cd_note = f" (ER-2 hồi chiêu {cd:.0f}s)" if cd > 0 else ""
                 self.last_action_note = f"Quét cổ cam P{angle}° tìm rác{cd_note}"
@@ -697,15 +707,15 @@ class AutonomousFSM:
         elif self.phase == FSMPhase.ALIGN_BODY_TO_CAM:
             cam_deg = self.robot.cam_angle
             if cam_deg < 78:
-                await self.robot.send_command("L")
-                await self.robot.send_command("C1")
+                await self._command("L")
+                await self._command("C1")
                 self.last_action_note = f"Cổ cam lệch trái ({cam_deg}°) -> Xoay thân L & trả cam C1(90°)"
             elif cam_deg > 102:
-                await self.robot.send_command("R")
-                await self.robot.send_command("C1")
+                await self._command("R")
+                await self._command("C1")
                 self.last_action_note = f"Cổ cam lệch phải ({cam_deg}°) -> Xoay thân R & trả cam C1(90°)"
             else:
-                await self.robot.send_command("C1")
+                await self._command("C1")
                 self.last_action_note = "Thân xe đã thẳng hướng camera (90°)"
             self.phase = FSMPhase.APPROACH_AND_GRAB
 
@@ -719,7 +729,7 @@ class AutonomousFSM:
             self.last_detection = det
             if not det.get("found"):
                 self.lost_ticks += 1
-                await self.robot.send_command("S")
+                await self._command("S")
                 if self.lost_ticks >= 3:
                     self.lost_ticks = 0
                     self._er2_verified_current_target = False
@@ -735,17 +745,17 @@ class AutonomousFSM:
                 ymax_norm = metrics["ymax_norm"]
 
                 if zone == "LEFT":
-                    await self.robot.send_command("L")
+                    await self._command("L")
                     self.last_action_note = f"Lệch trái ({metrics['x_center_norm']:.0%} < 35%) -> Bẻ lái L"
                 elif zone == "RIGHT":
-                    await self.robot.send_command("R")
+                    await self._command("R")
                     self.last_action_note = f"Lệch phải ({metrics['x_center_norm']:.0%} > 65%) -> Bẻ lái R"
                 else:
                     if ymax_norm >= self.GrabYmaxThreshold:
                         self.is_grabbing_or_dropping = True
                         try:
-                            await self.robot.send_command("S")
-                            grab_res = await self.robot.send_command("G")
+                            await self._command("S")
+                            grab_res = await self._command("G")
                         finally:
                             self.is_grabbing_or_dropping = False
                         self.carrying_trash = True
@@ -757,7 +767,7 @@ class AutonomousFSM:
                             f"Đạt tầm kẹp (ymax={ymax_norm:.2f} >= 0.82) -> {grab_res['reply']} -> Tìm ArUco ID=0"
                         )
                     else:
-                        await self.robot.send_command("F")
+                        await self._command("F")
                         self.last_action_note = (
                             f"Bám giữa ({metrics['x_center_norm']:.0%}), tiến tới mục tiêu (ymax={ymax_norm:.2f}/0.82)"
                         )
@@ -773,17 +783,17 @@ class AutonomousFSM:
             if zone_det.get("found"):
                 cam_deg = self.robot.cam_angle
                 if cam_deg < 78:
-                    await self.robot.send_command("L")
+                    await self._command("L")
                 elif cam_deg > 102:
-                    await self.robot.send_command("R")
-                await self.robot.send_command("C1")
+                    await self._command("R")
+                await self._command("C1")
                 self.lost_ticks = 0
                 self.phase = FSMPhase.RETURN_AND_DROP
                 self.last_action_note = "Đã khóa trạm ArUco ID=0 -> Tiến về thả rác"
             else:
                 angle = SCAN_ANGLES[self.scan_idx % len(SCAN_ANGLES)]
                 self.scan_idx += 1
-                await self.robot.send_command(f"P{angle}")
+                await self._command(f"P{angle}")
                 self.last_action_note = f"Đang xoay cam P{angle}° tìm mã ArUco ID=0"
 
         # PHA 5: RETURN_AND_DROP
@@ -796,7 +806,7 @@ class AutonomousFSM:
             self.last_detection = zone_det
             if not zone_det.get("found"):
                 self.lost_ticks += 1
-                await self.robot.send_command("S")
+                await self._command("S")
                 if self.lost_ticks >= 3:
                     self.lost_ticks = 0
                     self.phase = FSMPhase.PAN_FIND_ZONE
@@ -808,17 +818,17 @@ class AutonomousFSM:
                 ymax_norm = metrics["ymax_norm"]
 
                 if zone == "LEFT":
-                    await self.robot.send_command("L")
+                    await self._command("L")
                     self.last_action_note = "Căn trái về trạm ArUco (L)"
                 elif zone == "RIGHT":
-                    await self.robot.send_command("R")
+                    await self._command("R")
                     self.last_action_note = "Căn phải về trạm ArUco (R)"
                 else:
                     if ymax_norm >= self.DropYmaxThreshold:
                         self.is_grabbing_or_dropping = True
                         try:
-                            await self.robot.send_command("S")
-                            drop_res = await self.robot.send_command("D")
+                            await self._command("S")
+                            drop_res = await self._command("D")
                         finally:
                             self.is_grabbing_or_dropping = False
                         self.carrying_trash = False
@@ -848,7 +858,7 @@ class AutonomousFSM:
                             f"{'OK' if sync_res.get('ok') else sync_res.get('error')}"
                         )
                     else:
-                        await self.robot.send_command("F")
+                        await self._command("F")
                         self.last_action_note = f"Đang tiến vào trạm thả rác (ymax={ymax_norm:.2f})"
 
         await self._notify_state_change()
@@ -866,7 +876,8 @@ class AutonomousFSM:
         except Exception as exc:
             self.last_action_note = f"Lỗi vòng lặp FSM: {exc}"
             self.running = False
-            await self.robot.send_command("S")
+            self.phase = FSMPhase.EMERGENCY_STOP
+            await self.robot.emergency_stop()
 
     async def _on_live_event(self, event: dict[str, Any]) -> None:
         ev_type = event.get("type")
@@ -937,6 +948,7 @@ class AutonomousFSM:
     async def emergency_stop(self) -> dict[str, Any]:
         """Ngắt khẩn cấp ngay lập tức mọi tác vụ tự hành / Live Session và gửi lệnh phanh 'S'."""
         self.running = False
+        stop_entry = await self.robot.emergency_stop()
         if self._er2_verify_task and not self._er2_verify_task.done():
             self._er2_verify_task.cancel()
         if self.live_session and self.live_session.active:
@@ -949,11 +961,10 @@ class AutonomousFSM:
                 pass
         self._task = None
         self.phase = FSMPhase.EMERGENCY_STOP
-        stop_entry = await self.robot.send_command("S")
         self.last_action_note = "PHANH KHẨN CẤP (EMERGENCY STOP) — Đã gửi S!"
         await self._notify_state_change()
         return {
-            "ok": True,
+            "ok": stop_entry["ok"],
             "phase": self.phase.value,
             "running": self.running,
             "robot_reply": stop_entry["reply"],
