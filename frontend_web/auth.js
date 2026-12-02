@@ -284,12 +284,8 @@
     }
   }
 
-  async function getAuthHeaders(manualSecret = '') {
+  async function getAuthHeaders() {
     const headers = { 'Content-Type': 'application/json' };
-    const cleanSecret = String(manualSecret || '').trim();
-    if (cleanSecret) {
-      headers['x-ecorover-secret'] = cleanSecret;
-    }
     const token = await getIdToken(false);
     if (token) {
       headers.Authorization = `Bearer ${token}`;

@@ -1,0 +1,3 @@
+# Local dummy values only. Operators provision deployed secrets separately.
+FIREBASE_PROJECT_ID=demo-ecorover
+FIREBASE_DATABASE_URL=http://127.0.0.1:9000

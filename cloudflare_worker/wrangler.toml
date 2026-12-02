@@ -4,3 +4,11 @@ compatibility_date = "2025-01-01"
 
 [observability]
 enabled = true
+
+[[durable_objects.bindings]]
+name = "AI_BUDGET"
+class_name = "AiBudget"
+
+[[migrations]]
+tag = "ai-v1"
+new_sqlite_classes = ["AiBudget"]

@@ -266,6 +266,7 @@
       adminTabData: '🗂️ Phiên & Bằng chứng',
       adminTabAiKeys: '🔑 Xoay Key AI (Quota Pool)',
       adminTabAudit: '🛡️ Nhật ký kiểm toán',
+      aiSecretBindings: 'Quản lý khóa bằng Cloudflare Secret bindings.',
       aiKeysTitle: 'Bể Xoay Vòng Key Free Google AI Studio (5 RPM • 20 RPD / Key)',
       aiKeysSecurityNote:
         'Mọi API Key nhập vào đều được mã hóa AES-256-GCM ngay tại Cloudflare Worker trước khi lưu Firebase RTDB. Giao diện và cơ sở dữ liệu công khai không bao giờ hiển thị key gốc; thuật toán luôn ưu tiên key dùng ít nhất để dàn trải đều tải trên toàn bể.',
@@ -594,6 +595,7 @@
       adminTabData: '🗂️ Sessions & Logs',
       adminTabAiKeys: '🔑 AI Key Rotation Pool',
       adminTabAudit: '🛡️ Audit Trail',
+      aiSecretBindings: 'Manage credentials through Cloudflare secret bindings.',
       aiKeysTitle: 'Google AI Studio Free Key Rotation Pool (5 RPM • 20 RPD / Key)',
       aiKeysSecurityNote:
         'Every API Key is encrypted with AES-256-GCM inside Cloudflare Worker before writing to Firebase RTDB. Plaintext keys are never returned to the frontend or public DB; the scheduler always picks the least-used key to distribute load evenly.',

@@ -28,7 +28,6 @@ from cloud_sync import CloudSyncClient, normalize_waste_type
 from gemini_er2 import (
     LIVE_MODEL,
     GeminiER2Engine,
-    GeminiER2LiveSession,
     action_from_box,
     compute_box_metrics,
 )
@@ -88,6 +87,8 @@ class AutonomousFSM:
         self.cloud_sync = cloud_sync
         req_eng = (default_engine or "HYBRID").strip().upper()
         self.active_engine = req_eng if req_eng in VALID_ENGINES else "HYBRID"
+        if not self.gemini.is_configured() or self.active_engine == "ER2_LIVE":
+            self.active_engine = "OFFLINE_YOLO"
         self.hybrid_er2_interval_sec: float = max(
             0.05,
             float(
@@ -129,7 +130,7 @@ class AutonomousFSM:
         self.last_action_note: str = f"Sẵn sàng (HYBRID: OpenVINO + ER-2 {self.hybrid_er2_interval_sec:.0f}s)"
         self._task: asyncio.Task | None = None
         self._frame_provider: Callable[[], np.ndarray] | None = None
-        self.live_session: GeminiER2LiveSession | None = None
+        self.live_session = None
 
         # Nhật ký Terminal Thị Giác (hiển thị OpenVINO chạy lúc nào, gọi ER-2 lúc nào trên /cockpit)
         self._events_lock = threading.Lock()
@@ -152,10 +153,10 @@ class AutonomousFSM:
         if req == "ER2_LIVE":
             live_check = self.gemini.check_live_availability()
             if not live_check["ok"]:
-                self.active_engine = "HYBRID"
+                self.active_engine = "OFFLINE_YOLO"
                 self.last_action_note = live_check["notice"]
-                return {**live_check, "active_engine": "HYBRID"}
-        self.active_engine = req
+                return {**live_check, "active_engine": self.active_engine}
+        self.active_engine = req if self.gemini.is_configured() else "OFFLINE_YOLO"
         self.last_action_note = f"Đã chuyển sang chế độ {self.active_engine}"
         return {
             "ok": True,
@@ -452,6 +453,7 @@ class AutonomousFSM:
                         self.last_action_note = f"[ER-2 Loại trừ đồ vật không phải rác]: {er2_det.get('reason', '')}"
                         self.record_ai_event("HYBRID", self.last_action_note, "warn")
             else:
+                self.active_engine = "OFFLINE_YOLO"
                 if er2_det.get("in_cooldown") or er2_det.get("rate_limited"):
                     cd = er2_det.get("cooldown_remaining_sec", 25)
                     self.last_action_note = f"ER-2 dính 429 -> Hồi chiêu {cd:.0f}s, chạy 100% bằng OpenVINO!"
@@ -503,118 +505,6 @@ class AutonomousFSM:
         self.last_hybrid_er2_trigger_ts = now_mono
         self._er2_verify_task = asyncio.create_task(self._async_hybrid_er2_scan(frame_bgr.copy()))
         return True
-
-    async def execute_live_tool(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
-        """Thực thi BLOCKING Function Calling do Gemini Robotics-ER 2 Live Session gọi về."""
-        name = (tool_name or "").strip()
-
-        if name == "move_rover":
-            direction = str(args.get("direction") or "S").strip().upper()
-            if direction not in {"F", "B", "L", "R", "S"}:
-                return {"ok": False, "error": f"Hướng không hợp lệ: {direction}"}
-            entry = await self.robot.send_command(direction)
-            self.phase = FSMPhase.RETURN_AND_DROP if self.carrying_trash else FSMPhase.APPROACH_AND_GRAB
-            self.last_action_note = f"[LIVE TOOL] move_rover('{direction}') -> {entry['reply']}"
-            await self._notify_state_change()
-            return {"ok": True, "reply": entry["reply"], "drive_state": self.robot.drive_state}
-
-        if name == "operate_claw":
-            action = str(args.get("action") or "G").strip().upper()
-            if action not in {"G", "D"}:
-                return {"ok": False, "error": f"Lệnh kẹp không hợp lệ: {action}"}
-            await self.robot.send_command("S")
-            entry = await self.robot.send_command(action)
-            if action == "G":
-                self.carrying_trash = True
-                self.phase = FSMPhase.PAN_FIND_ZONE
-                if self._frame_provider is not None:
-                    self.evidence_frame = self._frame_provider().copy()
-                self.last_action_note = f"[LIVE TOOL] Kẹp rác thành công ({entry['reply']})"
-                await self._notify_state_change()
-                return {"ok": True, "reply": entry["reply"], "carrying_trash": True}
-
-            self.carrying_trash = False
-            snap = (
-                self.evidence_frame
-                if self.evidence_frame is not None
-                else (
-                    self._frame_provider()
-                    if self._frame_provider is not None
-                    else np.zeros((240, 320, 3), dtype=np.uint8)
-                )
-            )
-            sync_res = await self.cloud_sync.push_collection_log(
-                frame_bgr=snap,
-                waste_type=self.locked_waste_type,
-                confidence=self.locked_confidence,
-                session_id=self.session_id,
-                source="auto_er2_live",
-                note=f"Live Session Cycle #{self.cycles_completed + 1} ({entry['reply']})",
-            )
-            self.cycles_completed += 1
-            self.phase = FSMPhase.PAN_SCAN_TRASH
-            self.last_action_note = (
-                f"[LIVE TOOL] Thả rác ({entry['reply']}) & Cloud: "
-                f"{'OK' if sync_res.get('ok') else sync_res.get('error')}"
-            )
-            await self._notify_state_change()
-            return {
-                "ok": True,
-                "reply": entry["reply"],
-                "carrying_trash": False,
-                "cloud_synced": bool(sync_res.get("ok")),
-                "cycles_completed": self.cycles_completed,
-            }
-
-        if name == "set_camera_neck":
-            raw_angle = int(args.get("angle", 90))
-            entry = await self.robot.send_command(f"P{raw_angle}")
-            self.phase = FSMPhase.PAN_FIND_ZONE if self.carrying_trash else FSMPhase.PAN_SCAN_TRASH
-            self.last_action_note = f"[LIVE TOOL] set_camera_neck({self.robot.cam_angle}°) -> {entry['reply']}"
-            await self._notify_state_change()
-            return {"ok": True, "reply": entry["reply"], "cam_angle": self.robot.cam_angle}
-
-        if name == "report_vision_target":
-            found = bool(args.get("found", False))
-            target_type = str(args.get("target_type") or ("plastic_bottle" if found else "none")).strip().lower()
-            box_2d = (
-                [
-                    int(args.get("ymin", 0)),
-                    int(args.get("xmin", 0)),
-                    int(args.get("ymax", 0)),
-                    int(args.get("xmax", 0)),
-                ]
-                if found
-                else [0, 0, 0, 0]
-            )
-            metrics = compute_box_metrics(box_2d)
-            suggested = action_from_box(found, metrics["box_2d"])
-            note = str(args.get("note") or "").strip()
-            det_obj = {
-                "ok": True,
-                "engine": "ER2_LIVE",
-                "source_stream": "ER2",
-                "found": found,
-                "target_type": target_type,
-                "confidence": 0.95 if found else 0.0,
-                "box_2d": metrics["box_2d"],
-                "suggested_action": suggested,
-                "reason": note or f"Live Session phát hiện {target_type} ({metrics['zone']})",
-                "x_center_norm": metrics["x_center_norm"],
-                "ymax_norm": metrics["ymax_norm"],
-                "zone": metrics["zone"],
-            }
-            self.er2_detection = det_obj
-            self.er2_detection_ts = time.time()
-            self.last_detection = det_obj
-            if found and target_type != "drop_zone" and not self.carrying_trash:
-                self.locked_waste_type = target_type
-                if self._frame_provider is not None:
-                    self.evidence_frame = self._frame_provider().copy()
-            await self._notify_state_change()
-            return {"ok": True, "reply": "HUD_UPDATED", "zone": metrics["zone"], "suggested_action": suggested}
-
-        return {"ok": False, "error": f"Unknown tool: {name}"}
 
     async def detect_trash_phase1(self, frame_bgr: np.ndarray) -> dict[str, Any]:
         """
@@ -1019,25 +909,6 @@ class AutonomousFSM:
         self.er2_guidance_active = False
         self.last_hybrid_er2_trigger_ts = 0.0
         self._er2_verified_current_target = False
-
-        if self.active_engine == "ER2_LIVE" and self.gemini.is_configured():
-            live_client, live_lease = await self.gemini.acquire_live_client()
-            if live_client is not None:
-                self.live_session = GeminiER2LiveSession(
-                    client=live_client,
-                    tool_executor=self.execute_live_tool,
-                    on_event=self._on_live_event,
-                )
-                key_note = f" [{live_lease.get('masked_key')}]" if live_lease.get("masked_key") else ""
-                self.last_action_note = f"Đang khởi động Gemini Robotics-ER 2 Live Session{key_note}..."
-                await self.live_session.start(
-                    frame_provider=frame_provider,
-                    user_prompt=self.user_prompt,
-                )
-                await self._notify_state_change()
-                return self.get_state()
-            self.active_engine = "HYBRID"
-            self.last_action_note = str(live_lease.get("error") or "Hết quota Live Pool -> tự lùi về HYBRID.")
 
         self.last_action_note = f"Đã bật Tự hành 5 pha ({self.active_engine})"
         self._task = asyncio.create_task(self._run_loop())

@@ -502,7 +502,8 @@ async def _hybrid_preview_er2_scheduler() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global _bg_vision_thread, _hybrid_preview_task
-    generate_aruco_marker_png()
+    if not (BASE_DIR / "assets" / "aruco_zone_id0.png").exists():
+        generate_aruco_marker_png()
     await gemini_engine.sync_quota_from_worker()
     camera_stream.start()
     _bg_vision_stop.clear()
@@ -598,7 +599,7 @@ async def api_send_cmd(req: CmdRequest) -> dict[str, Any]:
 @app.post("/api/engine")
 async def api_set_engine(req: EngineRequest) -> dict[str, Any]:
     if req.reset_quota:
-        gemini_engine.reset_quota()
+        raise HTTPException(status_code=403, detail="Worker owns the session quota")
     try:
         res = fsm_controller.set_engine(req.engine)
     except ValueError as exc:

@@ -37,3 +37,8 @@ backend_ai/models/*_openvino_model/
 .DS_Store
 Thumbs.db
 *.log
+
+!.env.example
+!.dev.vars.example
+*.sqlite3*
+firmware_esp32cam/wifi_local.h

@@ -37,7 +37,8 @@ from cloud_sync import (
     compress_frame_base64_320x240,
     normalize_waste_type,
 )
-from gemini_er2 import GeminiER2Engine, action_from_box, detect_provider
+from gemini_er2 import GeminiER2Engine, action_from_box
+from worker_client import WorkerClient
 from generate_aruco import generate_aruco_marker_png
 from main import app, draw_hud_overlay
 from robot_client import RobotClient, normalize_uart_command
@@ -209,17 +210,18 @@ def test_distractor_shield_and_anti_flicker_tracker():
     assert ov_takeover is not None and ov_takeover["er2_tracked"] is False
 
     #    (d) HUD ở chế độ HYBRID KHÔNG vẽ khung tĩnh ER-2 lơ lửng khi bộ bám đã tắt!
-    fsm_hud = AutonomousFSM(RobotClient(), GeminiER2Engine(api_key=""), LocalVisionEngine(preferred_device="cpu"), CloudSyncClient(), default_engine="HYBRID")
+    fsm_hud = AutonomousFSM(RobotClient(), GeminiER2Engine(), LocalVisionEngine(preferred_device="cpu"), CloudSyncClient(), default_engine="HYBRID")
     fsm_hud.yolo_detection = {"found": False}
     fsm_hud.er2_detection = hard_obj
     fsm_hud.er2_detection_ts = time.time()
     blank = np.zeros((480, 640, 3), dtype=np.uint8)
-    hud_no_ghost = draw_hud_overlay(blank, fsm_hud, RobotClient(), GeminiER2Engine(api_key=""), LocalVisionEngine(preferred_device="cpu"))
+    hud_no_ghost = draw_hud_overlay(blank, fsm_hud, RobotClient(), GeminiER2Engine(), LocalVisionEngine(preferred_device="cpu"))
     # Vùng trung tâm (nơi hard_obj cũ nằm) phải KHÔNG có màu khung cyan (245, 225, 35)!
     cyan_pixels = np.sum((hud_no_ghost[160:380, 240:360, 0] > 220) & (hud_no_ghost[160:380, 240:360, 1] > 200) & (hud_no_ghost[160:380, 240:360, 2] < 60))
     assert int(cyan_pixels) == 0
 
 
+@pytest.mark.skipif(not (BACKEND_DIR / "models/best.pt").exists(), reason="team-trained weights required")
 def test_real_yolo26_openvino_640_blank_bg_and_gpu_to_cpu_fallback():
     vis = LocalVisionEngine()
     assert vis.imgsz == 640
@@ -270,9 +272,9 @@ def test_real_yolo26_openvino_640_blank_bg_and_gpu_to_cpu_fallback():
 
     hud = draw_hud_overlay(
         np.zeros((480, 640, 3), dtype=np.uint8),
-        AutonomousFSM(RobotClient(), GeminiER2Engine(api_key=""), broken, CloudSyncClient()),
+        AutonomousFSM(RobotClient(), GeminiER2Engine(), broken, CloudSyncClient()),
         RobotClient(),
-        GeminiER2Engine(api_key=""),
+        GeminiER2Engine(),
         broken,
     )
     assert hud.shape == (480, 640, 3)
@@ -311,15 +313,7 @@ async def test_robot_simulator_commands():
 
 @pytest.mark.asyncio
 async def test_er2_429_cooldown_and_quota_guard():
-    assert detect_provider("AQ.Ab8RN6Id-test", "AUTO") == "AI_STUDIO"
-    assert detect_provider("AQ.Ab8RN6Id-test", "VERTEX") == "VERTEX"
-
-    er2 = GeminiER2Engine(
-        api_key="AQ.Ab8RN6Id-dummy",
-        ai_provider="AUTO",
-        max_calls_per_session=5,
-        min_interval_sec=0.0,
-    )
+    er2 = GeminiER2Engine(WorkerClient("http://localhost", "dummy-token"))
     rem = er2.trigger_429_cooldown(25.0, reason="429 RESOURCE_EXHAUSTED")
     assert 23.0 <= rem <= 25.5
     q = er2.get_quota_state()
@@ -333,60 +327,6 @@ async def test_er2_429_cooldown_and_quota_guard():
 
 
 @pytest.mark.asyncio
-async def test_quota_counter_persists_across_restarts_and_syncs_worker_vault(tmp_path: Path):
-    """Đảm bảo bộ đếm số lượt gọi ER-2 KHÔNG bị reset về 0 sau khi khởi động lại Backend AI."""
-    q_file = tmp_path / ".quota_state.json"
-
-    # 1. Lưu bền vững trên đĩa qua 2 lần khởi tạo (giả lập tắt & bật lại start_ai.bat)
-    eng1 = GeminiER2Engine(
-        api_key="AQ.Ab8RN6Id-persist-test",
-        ai_provider="AUTO",
-        quota_state_path=q_file,
-        persist_quota=True,
-    )
-    eng1.calls_used = 17
-    eng1.local_pool.lease()
-    eng1.local_pool.lease()
-    eng1._save_persisted_quota()
-
-    eng2 = GeminiER2Engine(
-        api_key="AQ.Ab8RN6Id-persist-test",
-        ai_provider="AUTO",
-        quota_state_path=q_file,
-        persist_quota=True,
-    )
-    assert eng2.calls_used == 17
-    assert eng2.local_pool.get_summary()["total_rpd_used"] == 2
-
-    # 2. Đồng bộ trực tiếp số lượt đã dùng từ Cloudflare Worker Key Pool (Firebase RTDB) khi khởi động
-    class FakeWorkerPool:
-        def is_configured(self) -> bool:
-            return True
-
-        async def fetch_pool_summary(self):
-            return {
-                "total_keys": 3,
-                "active_keys": 3,
-                "ready_keys": 3,
-                "total_rpd_used": 23,
-                "total_rpd_capacity": 60,
-            }
-
-    eng3 = GeminiER2Engine(
-        api_key="AQ.Ab8RN6Id-worker-sync",
-        ai_provider="AUTO",
-        use_worker_pool=True,
-        worker_pool_client=FakeWorkerPool(),  # type: ignore[arg-type]
-        quota_state_path=q_file,
-        persist_quota=True,
-    )
-    q_state = await eng3.sync_quota_from_worker()
-    assert q_state["calls_used"] == 23
-    assert q_state["max_calls"] == 60
-    assert q_state["remaining_calls"] == 37
-
-
-@pytest.mark.asyncio
 async def test_hybrid_periodic_10s_nonblocking_handoff_and_skip_grab_drop():
     """
     Kiểm tra đầy đủ luồng HYBRID định kỳ 10s bất đồng bộ:
@@ -397,7 +337,7 @@ async def test_hybrid_periodic_10s_nonblocking_handoff_and_skip_grab_drop():
     4. Tự tạm bỏ qua lượt gọi ER-2 định kỳ khi xe đang ở bước kẹp/thả rác hoặc đang mang rác về trạm ArUco.
     """
     robot = RobotClient(mode="SIMULATOR")
-    er2 = GeminiER2Engine(api_key="AQ.dummy", ai_provider="AUTO", min_interval_sec=0.0)
+    er2 = GeminiER2Engine(WorkerClient("http://localhost", "dummy-token"))
     er2_call_counter = 0
 
     async def slow_er2_snapshot(*_args, **_kwargs):
@@ -537,7 +477,7 @@ async def test_hybrid_periodic_10s_nonblocking_handoff_and_skip_grab_drop():
 async def test_hybrid_periodic_er2_simulated_429_does_not_block_openvino():
     """Giả lập lỗi 429 ở luồng ER-2 định kỳ 10s: tự đặt hồi chiêu 25s, OpenVINO vẫn bám & kẹp bình thường không bị gián đoạn."""
     robot = RobotClient(mode="SIMULATOR")
-    er2 = GeminiER2Engine(api_key="AQ.dummy", ai_provider="AUTO", min_interval_sec=0.0)
+    er2 = GeminiER2Engine(WorkerClient("http://localhost", "dummy-token"))
     calls = 0
 
     async def fake_er2_429(*_args, **_kwargs):
@@ -631,7 +571,7 @@ def test_fastapi_default_hybrid_and_status_fields():
         assert r_status.status_code == 200
         st = r_status.json()
         assert st["ok"] is True
-        assert st["fsm"]["active_engine"] == "HYBRID"
+        assert st["fsm"]["active_engine"] == "OFFLINE_YOLO"
         assert st["fsm"]["hybrid_er2_interval_sec"] == pytest.approx(10.0)
         assert isinstance(st.get("ai_events"), list) and len(st["ai_events"]) >= 1
         assert "yolo_status" in st
@@ -656,29 +596,11 @@ def test_fastapi_default_hybrid_and_status_fields():
 
         with client.websocket_connect("/ws/telemetry") as ws:
             snap = ws.receive_json()
-            assert snap["fsm"]["active_engine"] == "HYBRID"
+            assert snap["fsm"]["active_engine"] == "OFFLINE_YOLO"
             assert "local_vision" in snap
             assert isinstance(snap.get("ai_events"), list)
 
 
-@pytest.mark.asyncio
-async def test_live_session_blocking_tools_and_cloud_sync():
-    robot = RobotClient(mode="SIMULATOR")
-    er2 = GeminiER2Engine(api_key="AQ.Ab8RN6Id-test", ai_provider="AUTO")
-    local_vis = LocalVisionEngine(preferred_device="cpu")
-    synced: list[dict] = []
-
-    class DummyCloud(CloudSyncClient):
-        async def push_collection_log(self, frame_bgr, **kwargs):
-            _, sz = compress_frame_base64_320x240(frame_bgr)
-            rec = {"ok": True, "byte_size": sz, **kwargs}
-            synced.append(rec)
-            self.last_sync = rec
-            return rec
-
-    fsm = AutonomousFSM(robot, er2, local_vis, DummyCloud(secret="b" * 32), default_engine="ER2_LIVE")
-    fsm._frame_provider = lambda: np.zeros((480, 640, 3), dtype=np.uint8)
-
-    await fsm.execute_live_tool("operate_claw", {"action": "G"})
-    r_drop = await fsm.execute_live_tool("operate_claw", {"action": "D"})
-    assert r_drop["cloud_synced"] is True and len(synced) == 1
+def test_live_session_disabled():
+    with TestClient(app) as client:
+        assert client.post("/api/live-session/start").status_code == 400

@@ -1,0 +1,9 @@
+# EcoRover integration handoff
+
+Branch `integration/stem-safety`, base `d8c8b94`. Run `git rev-parse HEAD` for the exact checkout including this document. Milestone commits are listed by `git log --oneline d8c8b94..HEAD`.
+
+Implemented: Worker-only snapshot and assistant, signed JWT and live RTDB membership, serializable Durable Object admission and cooldown, disabled Live streaming. Next: robot transport, firmware, durable delivery, FSM and cockpit. No hardware, trained weights, cloud secrets or production data supplied. Baseline contains two firmware placeholders, no tracked root README or AGENTS.md. Do not run the legacy production setup/reset scripts.
+
+Initial review covered the tracked tree, both reachable revisions, client/Worker call sites, firmware docs and startup paths. No tracked runtime logs. The old setup could print the shared admin secret and publish root-readable rules. Treat previously supplied keys and legacy vault contents as exposed, including copies in external logs. Operator must revoke affected keys, replace shared/service credentials as appropriate, restrict Firebase Web key to Firebase APIs/origins, inspect audit history, and apply deny-by-default database rules before enabling a new deployment. Historical artifacts persist in Git. No production action taken.
+
+Milestone 1 software validation: signed JWT and parallel quota integration test PASS, Python suite 11 PASS / 1 skipped (trained model). Real Firebase Rules and Cloudflare runtime deployment NOT RUN. Files by milestone: git show --stat for each integration commit.

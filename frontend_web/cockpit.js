@@ -959,27 +959,20 @@
   }
 
   async function getWriteHeadersOrWarn() {
-    const secret = (els.secretInput.value || '').trim();
-    if (secret) {
-      try {
-        localStorage.setItem('ecorover_secret', secret);
-      } catch {}
-    }
-
     const authApi = window.ECOROVER_AUTH;
     const hasGoogleJwt =
       authApi &&
       authApi.hasRole('operator') &&
       (await authApi.getIdToken(false));
 
-    if (!secret && !hasGoogleJwt) {
+    if (!hasGoogleJwt) {
       setToast(i18n().t('msgNeedSecret'), true);
-      els.secretInput.focus();
+
       return null;
     }
 
     const headers = { 'Content-Type': 'application/json' };
-    if (secret) headers['x-ecorover-secret'] = secret;
+
     if (hasGoogleJwt) headers.Authorization = `Bearer ${hasGoogleJwt}`;
     return headers;
   }
@@ -1237,16 +1230,6 @@
       });
     }
 
-    els.toggleSecretBtn.addEventListener('click', () => {
-      els.secretInput.type = els.secretInput.type === 'password' ? 'text' : 'password';
-    });
-
-    els.secretInput.addEventListener('change', () => {
-      try {
-        localStorage.setItem('ecorover_secret', els.secretInput.value.trim());
-      } catch {}
-    });
-
     els.newSessionBtn.addEventListener('click', createNewSession);
     els.captureLogBtn.addEventListener('click', captureAndSendLog);
     els.resetDemoBtn.addEventListener('click', resetDemoData);
@@ -1264,8 +1247,7 @@
   document.addEventListener('DOMContentLoaded', () => {
     cacheElements();
     try {
-      const savedSecret = localStorage.getItem('ecorover_secret');
-      if (savedSecret) els.secretInput.value = savedSecret;
+      localStorage.removeItem('ecorover_secret');
     } catch {}
     bindEvents();
     updateGoogleAuthBanner();
