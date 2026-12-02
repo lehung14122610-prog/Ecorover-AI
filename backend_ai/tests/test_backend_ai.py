@@ -565,7 +565,7 @@ def test_base64_compression_under_45kb():
     assert byte_size < 45 * 1024
 
 
-def test_fastapi_default_hybrid_and_status_fields():
+def test_fastapi_unconfigured_offline_mode_and_status_fields():
     with TestClient(app) as client:
         r_status = client.get("/api/status")
         assert r_status.status_code == 200

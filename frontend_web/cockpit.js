@@ -135,6 +135,21 @@
           renderSessionBadge();
         }
         const src = data.active_session || data.summary;
+        const counts=src.by_type || {};
+        for (const [id,key] of [['countBottles','plastic_bottle'],['countCans','aluminum_can'],['countPaper','paper']]) {
+          document.getElementById(id).textContent=String(counts[key] || 0);
+        }
+        const latest=(data.recent_logs || []).find(e=>e.image_base64 && (!data.active_session || e.session_id===data.active_session.session_id));
+        if (latest && state.lastEvidence!==latest.log_id && /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(latest.image_base64)) {
+          const image=new Image();
+          image.className='capture-thumb';
+          image.alt=latest.waste_type;
+          image.src=latest.image_base64;
+          const caption=document.createElement('span');
+          caption.textContent=[latest.source,latest.waste_type].filter(Boolean).join(' · ');
+          els.capturePreviewBox.replaceChildren(image,caption);
+          state.lastEvidence=latest.log_id;
+        }
         state.stats = {
           items: Number(src.total_items || 0),
           plastic: Number(src.total_plastic_grams || 0),
@@ -395,8 +410,8 @@
       for (const id of ['roverLink','frameSource','commandState','lineState','sonarState','sortingState','observedMarker','cloudModel','syncQueue']) set(id,'—');
       return;
     }
-    const recent=(r.recent_uart || []).find(e=>!['Q','T','H'].includes(e.cmd));
-    const command=r.pending || recent;
+    const active=r.pending && !['Q','T','H'].includes(r.pending.cmd) ? r.pending : null;
+    const command=active || (r.safety_blocked && r.last_fault) || r.last_actuation;
     set('roverLink',[r.mode,r.network,r.esp32_ip,r.mode==='ESP32_HTTP' && !r.connected ? i18n().t('linkOffline') : '',r.safety_blocked ? i18n().t('safetyBlocked') : ''].filter(Boolean).join(' · '));
     set('frameSource',[data.camera?.source,data.camera?.using_synthetic ? 'SIMULATOR' : data.camera?.fresh ? 'LIVE' : '—'].join(' · '));
     set('lineState',r.line ? [...r.line].map(bit=>bit==='1'?'●':'○').join(' ') : '—');

@@ -1,5 +1,19 @@
 # Classic Nano V3.0 / ATmega328P wiring
 
+```mermaid
+flowchart LR
+    Laptop <-->|"Wi-Fi HTTP / MJPEG"| ESP["AI-Thinker ESP32-CAM"]
+    ESP -->|"GPIO14 TX → D0 RX"| Nano
+    Nano -->|"D1 TX → 1k/2k divider → GPIO13 RX"| ESP
+    Nano -->|"D5/D6 PWM and four direction pins"| L298N
+    L298N --> Left["Two left DC motors"]
+    L298N --> Right["Two right DC motors"]
+    Nano -->|"D9/D10/D11 signals"| Servos["Neck, arm and claw"]
+    Sonar["HC-SR04"] <-->|"D3 trigger / D2 echo"| Nano
+    Line["Five digital line outputs"] -->|"A0…A4"| Nano
+    Switch["Normally closed emergency switch"] -->|"A5"| Nano
+```
+
 | Nano | Connection |
 |---|---|
 | D0 RX | ESP32 GPIO14 TX (3.3 V), common ground |

@@ -1,4 +1,5 @@
 """Worker-only Gemini snapshot client and shared image geometry."""
+
 from __future__ import annotations
 import asyncio
 import base64
@@ -13,6 +14,7 @@ from worker_client import WorkerClient
 
 LIVE_MODEL = "gemini-robotics-er-2-streaming-preview"
 VALID_ACTIONS = {"SCAN", "L", "R", "F", "S", "G", "D"}
+
 
 def compute_box_metrics(box_2d: list[int] | tuple[int, ...]) -> dict[str, Any]:
     """Chuẩn hóa box_2d [ymin, xmin, ymax, xmax] thang 0..1000 & tính vùng ngang 35%-65%."""
@@ -59,7 +61,9 @@ def compute_box_metrics(box_2d: list[int] | tuple[int, ...]) -> dict[str, Any]:
     }
 
 
-def action_from_box(found: bool, box_2d: list[int], grab_ymax_threshold: float = 0.82) -> str:
+def action_from_box(
+    found: bool, box_2d: list[int], grab_ymax_threshold: float = 0.82
+) -> str:
     if not found:
         return "SCAN"
     m = compute_box_metrics(box_2d)
@@ -93,19 +97,36 @@ def parse_er2_json(raw_text: str) -> dict[str, Any]:
         else:
             raise
 
-    found = data.get("found") is True and data.get("target_type") in ("plastic_bottle","aluminum_can","paper")
-    target_type = str(data.get("target_type") or ("plastic_bottle" if found else "none")).strip().lower()
+    found = data.get("found") is True and data.get("target_type") in (
+        "plastic_bottle",
+        "aluminum_can",
+        "paper",
+    )
+    target_type = (
+        str(data.get("target_type") or ("plastic_bottle" if found else "none"))
+        .strip()
+        .lower()
+    )
     conf_raw = float(data.get("confidence", 0.9 if found else 0.0) or 0.0)
     confidence = round(max(0.0, min(1.0, conf_raw)), 3)
 
     raw_box = data.get("box_2d") if found else [0, 0, 0, 0]
-    metrics = compute_box_metrics(raw_box if isinstance(raw_box, (list, tuple)) else [0, 0, 0, 0])
+    metrics = compute_box_metrics(
+        raw_box if isinstance(raw_box, (list, tuple)) else [0, 0, 0, 0]
+    )
 
     suggested = str(data.get("suggested_action") or "").strip().upper()
     if suggested not in VALID_ACTIONS:
         suggested = action_from_box(found, metrics["box_2d"])
 
-    reason = str(data.get("reason") or ("Đã phát hiện mục tiêu" if found else "Không thấy rác tái chế trong khung hình")).strip()
+    reason = str(
+        data.get("reason")
+        or (
+            "Đã phát hiện mục tiêu"
+            if found
+            else "Không thấy rác tái chế trong khung hình"
+        )
+    ).strip()
 
     return {
         "found": found,
@@ -126,21 +147,27 @@ class GeminiER2Engine:
         self.calls_used = 0
         self.max_calls = 200
         self.known = False
-        self._until = 0.
+        self._until = 0.0
+        self.last_failure = None
         self._lock = asyncio.Lock()
 
     def is_configured(self):
         return self.worker.configured()
 
     def get_er2_cooldown_remaining(self):
-        return max(0., self._until - time.monotonic())
+        return max(0.0, self._until - time.monotonic())
 
-    def trigger_429_cooldown(self, seconds=30., reason=""):
+    def trigger_429_cooldown(self, seconds=30.0, reason=""):
+        self.last_failure = "RATE_LIMIT"
         self._until = max(self._until, time.monotonic() + seconds)
         return self.get_er2_cooldown_remaining()
 
     def check_live_availability(self):
-        return {"ok": False, "notice": "Worker streaming unavailable", "model": LIVE_MODEL}
+        return {
+            "ok": False,
+            "notice": "Worker streaming unavailable",
+            "model": LIVE_MODEL,
+        }
 
     def _observe(self, data):
         if type(data.get("calls_used")) is int and data.get("max_calls") == 200:
@@ -149,12 +176,24 @@ class GeminiER2Engine:
 
     def get_quota_state(self):
         delay = self.get_er2_cooldown_remaining()
-        return {"provider": "Cloudflare Worker", "model":"gemini-robotics-er-2-preview",
-                "calls_used": self.calls_used if self.known else None, "max_calls": self.max_calls,
-                "remaining_calls": self.max_calls - self.calls_used if self.known else None,
-                "er2_cooldown_until": time.time() + delay if delay else 0,
-                "cooldown_remaining_sec":delay, "in_429_cooldown":bool(delay), "live_supported":False,
-                "status":"READY" if self.known and not delay else "OFFLINE_YOLO"}
+        return {
+            "provider": "Cloudflare Worker",
+            "model": "gemini-robotics-er-2-preview",
+            "calls_used": self.calls_used if self.known else None,
+            "max_calls": self.max_calls,
+            "remaining_calls": self.max_calls - self.calls_used if self.known else None,
+            "er2_cooldown_until": time.time() + delay if delay else 0,
+            "cooldown_remaining_sec": delay,
+            "in_429_cooldown": bool(delay) and self.last_failure == "RATE_LIMIT",
+            "live_supported": False,
+            "status": (
+                "LIMIT_REACHED"
+                if self.known and self.calls_used >= self.max_calls
+                else "READY"
+                if self.known and not delay
+                else "OFFLINE_YOLO"
+            ),
+        }
 
     async def sync_quota_from_worker(self):
         try:
@@ -165,31 +204,82 @@ class GeminiER2Engine:
             self.known = False
         return self.get_quota_state()
 
-    async def analyze_snapshot(self, frame_bgr, task_mode="trash", user_prompt="", wait_for_rate_limit=False):
-        offline = {"ok":False,"found":False,"source_stream":"ER2","reason":"OFFLINE_YOLO"}
-        if self._lock.locked() or not self.is_configured() or self.get_er2_cooldown_remaining():
-            return {**offline, "throttled":True, "in_cooldown":bool(self.get_er2_cooldown_remaining())}
+    async def analyze_snapshot(
+        self, frame_bgr, task_mode="trash", user_prompt="", wait_for_rate_limit=False
+    ):
+        offline = {
+            "ok": False,
+            "found": False,
+            "source_stream": "ER2",
+            "reason": "OFFLINE_YOLO",
+        }
+        if self.known and self.calls_used >= self.max_calls:
+            return {**offline, "quota_exhausted": True}
+        if (
+            self._lock.locked()
+            or not self.is_configured()
+            or self.get_er2_cooldown_remaining()
+        ):
+            return {
+                **offline,
+                "throttled": True,
+                "in_cooldown": bool(self.get_er2_cooldown_remaining()),
+            }
         async with self._lock:
             try:
                 jpeg = await asyncio.to_thread(self.encode_frame_jpeg, frame_bgr)
-                prompt = ("Detect discarded plastic_bottle, aluminum_can or paper only. Ignore people and electronics. "
-                          "Return JSON with found (boolean), target_type, confidence, box_2d [ymin,xmin,ymax,xmax] "
-                          "on a 0..1000 scale, reason in Vietnamese. " + user_prompt[:300])
-                res = await self.worker.call("POST","/api/ai/er2-snapshot",
-                                             {"prompt":prompt,"image_base64":base64.b64encode(jpeg).decode("ascii")})
+                prompt = (
+                    "Detect discarded plastic_bottle, aluminum_can or paper only. Ignore people and electronics. "
+                    "Return JSON with found (boolean), target_type, confidence, box_2d [ymin,xmin,ymax,xmax] "
+                    "on a 0..1000 scale, reason in Vietnamese. " + user_prompt[:300]
+                )
+                res = await self.worker.call(
+                    "POST",
+                    "/api/ai/er2-snapshot",
+                    {
+                        "prompt": prompt,
+                        "image_base64": base64.b64encode(jpeg).decode("ascii"),
+                    },
+                )
                 data = res.json()
                 self._observe(data)
                 res.raise_for_status()
-                return {**parse_er2_json(data["raw_text"]), "ok": True, "source_stream":"ER2"}
-            except (httpx.HTTPError, ValueError, KeyError, TypeError, cv2.error):
-                delay = self.trigger_429_cooldown()
-                return {**offline, "in_cooldown":True, "cooldown_remaining_sec":delay}
+                self.last_failure = None
+                return {
+                    **parse_er2_json(data["raw_text"]),
+                    "ok": True,
+                    "source_stream": "ER2",
+                }
+            except (
+                httpx.HTTPError,
+                ValueError,
+                KeyError,
+                TypeError,
+                OverflowError,
+                cv2.error,
+            ) as exc:
+                limited = (
+                    isinstance(exc, httpx.HTTPStatusError)
+                    and exc.response.status_code == 429
+                )
+                self.last_failure = "RATE_LIMIT" if limited else "WORKER_UNAVAILABLE"
+                self._until = time.monotonic() + 30.0
+                return {
+                    **offline,
+                    "reason": self.last_failure,
+                    "rate_limited": limited,
+                    "in_cooldown": True,
+                    "cooldown_remaining_sec": self.get_er2_cooldown_remaining(),
+                }
 
     @staticmethod
-    def encode_frame_jpeg(frame_bgr: np.ndarray, width: int = 640, height: int = 480, quality: int = 78) -> bytes:
+    def encode_frame_jpeg(
+        frame_bgr: np.ndarray, width: int = 640, height: int = 480, quality: int = 78
+    ) -> bytes:
         resized = cv2.resize(frame_bgr, (width, height), interpolation=cv2.INTER_AREA)
-        ok, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        ok, buf = cv2.imencode(
+            ".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), quality]
+        )
         if not ok:
             raise RuntimeError("Không thể nén ảnh JPEG cho Gemini ER2.")
         return buf.tobytes()
-

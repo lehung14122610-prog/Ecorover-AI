@@ -6,7 +6,7 @@ const MAX_BODY = 256 * 1024;
 const json = (value, status = 200) => Response.json(value, {status});
 const ptDay = new Intl.DateTimeFormat('en-CA', {timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit'});
 
-async function boundedJson(request) {
+export async function boundedJson(request) {
   if (!request.headers.get('Content-Type')?.toLowerCase().startsWith('application/json')) throw 415;
   if (Number(request.headers.get('Content-Length')) > MAX_BODY) throw 413;
   const reader = request.body?.getReader();
@@ -29,7 +29,7 @@ export class AiBudget {
   }
 
   async fetch(request) {
-    const {uid, project, session, action, lease, cooldown} = await request.json();
+    const {uid, project, session, action, lease, cooldown, rpm=5, rpd=20} = await request.json();
     const now = Date.now();
     const store = this.storage;
     const result = await store.transaction(async tx => {
@@ -45,28 +45,29 @@ export class AiBudget {
       if (action === 'finish') {
         await tx.put(projectKey, {...p, active: active.filter(x => x.id !== lease),
           until: Math.max(p.until || 0, now + cooldown)});
+        if (u.lease===lease) await tx.put(userKey,{...u, lease:null, activeUntil:0});
         return {ok:true};
       }
       const minute = (p.minute || []).filter(t => t > now - 60000);
       const userMinute = (u.minute || []).filter(t => t > now - 60000);
       const day = ptDay.format(now);
       const daily = p.day === day ? p.daily : 0;
-      if (used >= 200 || daily >= 20 || minute.length >= 5 || userMinute.length >= 3 ||
-          p.until > now || active.length >= 2 || active.some(x => x.uid === uid)) {
+      if (used >= 200 || daily >= rpd || minute.length >= rpm || userMinute.length >= 3 ||
+          p.until > now || u.activeUntil > now || active.length >= 2 || active.some(x => x.uid === uid)) {
         return {ok:false, ...quota};
       }
       const id = crypto.randomUUID();
       await tx.put(sessionKey, used + 1);
       await tx.put(projectKey, {minute: [...minute, now], day, daily: daily + 1,
         active: [...active, {uid, id, until:now + 45000}], until:p.until || 0});
-      await tx.put(userKey, {minute:[...userMinute, now]});
+      await tx.put(userKey, {minute:[...userMinute, now],lease:id,activeUntil:now+45000});
       return {ok:true, lease:id, calls_used:used + 1, max_calls:200};
     });
     return json(result, result.ok ? 200 : 429);
   }
 }
 
-export async function handleAi(request, env, path, {authenticateRequest, rtdbRequest, jsonResponse}) {
+export async function handleAi(request, env, path, {authenticateRequest, rtdbRequest, jsonResponse}, ctx) {
   const reply = (s, value) => jsonResponse(request, s, value);
   const auth = await authenticateRequest(request, env, {requiredRole:'operator'});
   if (!auth.ok) return reply(auth.status, {ok:false, error:auth.error});
@@ -81,10 +82,14 @@ export async function handleAi(request, env, path, {authenticateRequest, rtdbReq
   if (project?.enabled !== true || !/^[a-z0-9-]{3,63}$/.test(project.project_id || '')) {
     return reply(403, {ok:false, error:'Project unavailable'});
   }
+  const rpm=project.rpm ?? 5, rpd=project.rpd ?? 20;
+  if (!Number.isInteger(rpm) || rpm<1 || rpm>5 || !Number.isInteger(rpd) || rpd<1 || rpd>20) {
+    return reply(503,{ok:false,error:'Invalid project limits'});
+  }
   const stub = env.AI_BUDGET.get(env.AI_BUDGET.idFromName('team-v1'));
   const budget = async (action, extra = {}) => {
     const response = await stub.fetch('https://budget.internal/', {method:'POST',
-      body:JSON.stringify({uid, project:project.project_id, session:member.session, action, ...extra})});
+      body:JSON.stringify({uid, project:project.project_id, session:member.session, rpm, rpd, action, ...extra})});
     return response.json();
   };
   if (path === '/api/ai/quota') return reply(200, await budget('status'));
@@ -106,6 +111,7 @@ export async function handleAi(request, env, path, {authenticateRequest, rtdbReq
   const {lease, ...quota} = await budget('reserve');
   if (!quota.ok) return reply(429, {...quota, error:'Quota or concurrency limit'});
   let cooldown = 0;
+  let outcome = 503;
   try {
     const upstream = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
       method:'POST', redirect:'error', signal:AbortSignal.timeout(15000),
@@ -113,8 +119,11 @@ export async function handleAi(request, env, path, {authenticateRequest, rtdbReq
       body:JSON.stringify({contents:[{role:'user',parts}], generationConfig:{maxOutputTokens:1024,
         ...(vision ? {responseMimeType:'application/json'} : {})}})
     });
+    outcome=upstream.status;
     if (!upstream.ok) {
-      cooldown = upstream.status === 429 ? Math.max(60000, (Number(upstream.headers.get('Retry-After')) || 0)*1000) : 10000;
+      const retry=upstream.headers.get('Retry-After') || '';
+      const wait=/^\d+$/.test(retry) ? Number(retry)*1000 : Date.parse(retry)-Date.now();
+      cooldown=upstream.status===429 ? Math.max(60000,Number.isFinite(wait) ? wait : 0) : 10000;
       return reply(upstream.status === 429 ? 429 : 502, {...quota, ok:false, error:'Provider unavailable'});
     }
     const data = await upstream.json();
@@ -126,5 +135,12 @@ export async function handleAi(request, env, path, {authenticateRequest, rtdbReq
     return reply(503, {...quota, ok:false, error:'Offline'});
   } finally {
     await budget('finish', {lease, cooldown});
+    // Only operational metadata is projected to RTDB. Admission remains transactional.
+    const audit = {uid, alias:member.alias, project:project.project_id, session:member.session,
+      calls_used:quota.calls_used, model, upstream_status:outcome, cooldown_until:cooldown ? Date.now()+cooldown : 0,
+      at:Date.now()};
+    const writeAudit=rtdbRequest(env,'PUT','/ai_audit/'+lease,{body:audit});
+    if (ctx) ctx.waitUntil(writeAudit);
+    else await writeAudit;
   }
 }

@@ -234,6 +234,7 @@
 
   // Dự phòng: Gọi GET /api/live từ Cloudflare Worker
   async function fetchLiveFromWorker() {
+    showLocalQueue();
     try {
       const res = await fetch(`${liveState.apiBase}/api/live`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -245,6 +246,16 @@
         renderAll();
       }
     } catch { updateConnBadge('init'); }
+  }
+
+  async function showLocalQueue() {
+    if (!['localhost','127.0.0.1'].includes(location.hostname)) return;
+    document.getElementById('localQueueRow').hidden=false;
+    const output=document.getElementById('localQueueValue');
+    try {
+      const res=await fetch((cfg.BACKEND_AI_URL || 'http://127.0.0.1:8000')+'/api/status',{signal:AbortSignal.timeout(1500)});
+      output.textContent=String((await res.json()).sync_queue ?? '—');
+    } catch { output.textContent='—'; }
   }
 
   function activateRestFallback() {

@@ -1,4 +1,5 @@
 """Create member configuration from the example on first launch."""
+
 from pathlib import Path
 
 

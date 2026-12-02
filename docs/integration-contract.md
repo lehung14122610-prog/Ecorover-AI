@@ -15,3 +15,5 @@ Collection delivery: DONE:DROP creates one UUID and JPEG in local SQLite. A sing
 Home origin is the robot pose when connected at the station. Dead reckoning integrates estimated speeds only for the acknowledged motor watchdog interval. It has large error without encoders; it only guides a bounded return. At medium range, markers 0–2 identify the station cluster. At close range, drop requires the locked ID (bottle 0, can 1, paper 2), central image bin, marker size/foreshortening/roll checks, sonar 2–30 cm, clear line inputs and a centered camera. Search stops at 60 s outbound or 45 s returning. Calibrate thresholds, speed/turn estimates and mounting angle with the actual robot.
 
 Cockpit consumes /ws/telemetry. Unknown quota and stale sensor values display explicitly. Only the separate mock canvas simulates locally. The Live gallery tags simulated evidence.
+
+The Worker checks Firebase account disabled/validSince, current role and membership before admission. Concurrent reconnect and emergency STOP invalidate the reconnect intent. A demo reset keeps confirmed physical event IDs and their evidence; deleted simulator events keep tombstones against later retries.

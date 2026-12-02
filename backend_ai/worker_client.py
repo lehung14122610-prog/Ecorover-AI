@@ -1,4 +1,5 @@
 """Member credentials for a single configured Worker."""
+
 import os
 from pathlib import Path
 from urllib.parse import urlparse
@@ -25,12 +26,20 @@ class WorkerClient:
 
     def configured(self):
         uri = urlparse(self.url)
-        secure = uri.scheme == "https" or (uri.scheme == "http" and uri.hostname in ("localhost", "127.0.0.1"))
+        secure = uri.scheme == "https" or (
+            uri.scheme == "http" and uri.hostname in ("localhost", "127.0.0.1")
+        )
         return bool(secure and uri.hostname and not uri.username and self.credential())
 
     async def call(self, method, path, body=None):
         if not self.configured():
             raise ValueError("Worker credentials unavailable")
-        async with httpx.AsyncClient(timeout=20, transport=self.transport, follow_redirects=False) as client:
-            return await client.request(method, self.url + path,
-                                        headers={"Authorization": "Bearer " + self.credential()}, json=body)
+        async with httpx.AsyncClient(
+            timeout=20, transport=self.transport, follow_redirects=False
+        ) as client:
+            return await client.request(
+                method,
+                self.url + path,
+                headers={"Authorization": "Bearer " + self.credential()},
+                json=body,
+            )

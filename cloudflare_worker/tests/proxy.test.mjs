@@ -28,10 +28,12 @@ function fixture() {
 }
 test('Worker entrypoint verifies JWT, live membership, request shape and quota',async t=>{
   const {env,data}=fixture();
-  let hits=0, role='operator', revoked=0, status=200;
+  let hits=0, role='operator', revoked=0, status=200, validSince=0, disabled=false;
   t.mock.method(globalThis,'fetch',async (url,init)=>{
     if(url.includes('/jwk/')) return Response.json({keys:[jwk]});
     if(url.includes('oauth2.googleapis.com')) return Response.json({access_token:'dummy'});
+    if(url.includes('identitytoolkit.googleapis.com')) return Response.json({users:[{localId:'member',validSince,disabled}]});
+    if(url.includes('/ai_audit/')) { assert.ok(!init.body.includes(env.GEMINI_KEY_01)); return Response.json({}); }
     if(url.includes('/users/member.json')) return Response.json({uid:'member',role,status:'active'});
     if(url.includes('/ai_members/member.json')) return Response.json({enabled:true,alias:'GEMINI_KEY_01',session:'mission',valid_after:revoked});
     if(url.includes('/ai_projects/')) return Response.json({enabled:true,project_id:'project-one'});
@@ -46,11 +48,17 @@ test('Worker entrypoint verifies JWT, live membership, request shape and quota',
   for(const invalid of ['',await token({exp:now-1}),await token({aud:'other'}),await token({iss:'wrong'}),jwt.slice(0,-8)+'AAAAAAAA']) {
     assert.equal((await post({prompt:'x'},invalid)).status,401);
   }
+  disabled=true; assert.equal((await post({prompt:'x'})).status,401); disabled=false;
+  validSince=now+1; assert.equal((await post({prompt:'x'})).status,401); validSince=0;
   role='user'; assert.equal((await post({prompt:'x'})).status,403); role='operator';
   revoked=now; assert.equal((await post({prompt:'x'})).status,403); revoked=0;
   assert.equal((await post({prompt:'x',model:'other'})).status,400);
   assert.equal((await post({prompt:'x'.repeat(270000)})).status,413);
   assert.equal((await post({},jwt,'/api/ai/keys/lease')).status,404);
+  const obsolete=new Request('https://worker.invalid/api/ai/assistant',{method:'POST',
+    headers:{'x-ecorover-secret':'dummy-shared-secret'}});
+  assert.equal((await worker.fetch(obsolete,env)).status,401);
+  assert.equal((await post({prompt:'image',image_base64:'invalid'},jwt,'/api/ai/er2-snapshot')).status,400);
   assert.equal(hits,0);
   data.set('session:mission',199);
   const results=await Promise.all(Array.from({length:15},()=>post({prompt:'x'})));
@@ -61,4 +69,6 @@ test('Worker entrypoint verifies JWT, live membership, request shape and quota',
   const limited=await post({prompt:'x'}); assert.equal(limited.status,429);
   assert.ok(!(await limited.text()).includes(env.GEMINI_KEY_01));
   assert.equal((await post({prompt:'x'})).status,429); assert.equal(hits,2);
+  data.clear(); status=200;
+  assert.equal((await post({prompt:'image',image_base64:'/9j/AA=='},jwt,'/api/ai/er2-snapshot')).status,200);
 });

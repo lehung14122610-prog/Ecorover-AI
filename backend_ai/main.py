@@ -1,9 +1,4 @@
-"""
-EcoRover AI — Máy chủ FastAPI Backend AI (Cổng 8000) — Mặc định HYBRID
-- Chạy nền liên tục YOLOv8n + ArUco ID=0 để vẽ khung bám XANH LÁ mượt + khung mờ các vật thể phụ.
-- Chạy song song chọn lọc Gemini ER-2 (vẽ khung CYAN) kèm cơ chế hồi chiêu 25s khi dính 429.
-- Nếu YOLO lỗi nạp model/DLL thì hiện cảnh báo đỏ rõ ràng ngay trên HUD `/video_feed` và `/api/status`.
-"""
+"""Local FastAPI cockpit, camera safety monitoring and YOLO26s / Worker ER-2 orchestration."""
 from __future__ import annotations
 
 import asyncio
@@ -433,7 +428,7 @@ def get_current_raw_frame() -> np.ndarray:
 def _background_offline_vision_loop() -> None:
     """
     Luồng Offline YOLO + ArUco chạy nền liên tục:
-    - Khởi động nạp thật `yolov8n.pt` ngay khi bật server để biết rõ `yolo_status` = READY hay ERROR.
+    - Khởi động nạp model của nhóm `best.pt` ngay khi bật server để biết rõ `yolo_status` = READY hay ERROR.
     - Cập nhật khung bám màu xanh lá mượt cho cả `/video_feed` lẫn `/ws/telemetry` ngay cả khi chưa bật Auto-Hunt.
     """
     local_vision.warmup()
@@ -461,7 +456,7 @@ def build_status_payload() -> dict[str, Any]:
         "yolo_error": vis_health["yolo_error"],
         "raw_top": vis_health["raw_top"],
         "robot": robot_client.get_state(),
-        "sync_queue": cloud_sync.pending(),
+        "sync_queue": cloud_sync.queue_depth,
         "fsm": fsm_controller.get_state(),
         "ai_quota": gemini_engine.get_quota_state(),
         "camera": {
@@ -594,7 +589,7 @@ async def member_session(request: Request):
     if request.headers.get("origin") not in LOCAL_UI:
         raise HTTPException(403,"Local cockpit required")
     bearer=request.headers.get("Authorization","")
-    gemini_engine.worker.token=bearer[7:] if bearer.startswith("Bearer ") else ""
+    gemini_engine.worker.token=bearer[7:] if bearer.startswith("Bearer ") else None
     if gemini_engine.worker.token:
         await gemini_engine.sync_quota_from_worker()
     else:
@@ -665,6 +660,7 @@ async def connect_robot(req: ConnectRequest):
         try:
             ip = rover_ip(req.esp32_ip or robot_client.esp32_ip)
             was_connected = robot_client.connected
+            connect_generation = robot_client.generation+1
             previous = await fsm_controller.emergency_stop()
             if was_connected and not previous["ok"]:
                 raise ValueError("Previous rover STOP unconfirmed")
@@ -679,9 +675,9 @@ async def connect_robot(req: ConnectRequest):
                     await asyncio.sleep(.075)
             if not camera_stream.fresh():
                 raise ValueError("Waiting for live ESP32 camera")
+            if robot_client.generation != connect_generation:
+                raise ValueError("Reconnect superseded by STOP")
             entry = await robot_client.connect()
-            for cmd in ("Q","T","H","C1"):
-                if entry["ok"]: entry = await robot_client.send_command(cmd)
             if not entry["ok"] or not robot_client.sensors_ok():
                 await robot_client.emergency_stop()
                 raise ValueError("STOP or sensor check failed")
@@ -692,6 +688,8 @@ async def connect_robot(req: ConnectRequest):
 
 @app.post("/api/cmd")
 async def api_send_cmd(req: CmdRequest) -> dict[str, Any]:
+    if _connection_lock.locked() and req.cmd.strip().upper() != "S":
+        raise HTTPException(409,"Reconnect in progress")
     if req.mode and req.mode != robot_client.mode:
         raise HTTPException(409, "Use configured ROBOT_MODE")
     if fsm_controller.running and req.cmd.upper() != "S":
@@ -780,6 +778,8 @@ async def api_auto_hunt(req: AutoHuntRequest) -> dict[str, Any]:
         fsm_controller.set_prompt(req.prompt)
 
     if req.enable:
+        if _connection_lock.locked():
+            raise HTTPException(409,"Reconnect in progress")
         if robot_client.mode == "ESP32_HTTP" and (robot_client.get_state()["safety_blocked"] or local_vision.yolo_status != "READY"):
             raise HTTPException(409,"Robot, camera, sensors and trained model must be ready")
         if robot_client.mode == "SIMULATOR": robot_client.latched = False

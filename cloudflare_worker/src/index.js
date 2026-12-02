@@ -1,5 +1,5 @@
 import {saveDrop,withDrops,recentEvidence,validEventId} from './collections.js';
-import {handleAi} from './ai.js';
+import {handleAi, boundedJson} from './ai.js';
 export {AiBudget} from './ai.js';
 /**
  * EcoRover AI — Cloudflare Worker API Gateway (ecorover-ai-api)
@@ -7,12 +7,12 @@ export {AiBudget} from './ai.js';
  * - Xác thực Firebase Auth Google ID Token (RS256 JWK) bằng Web Crypto API
  * - Phân quyền 4 tầng RBAC: user < operator < admin < super_admin (Tier Ngầm)
  * - Đọc/Ghi Firebase Realtime Database qua REST API (không dùng firebase-admin)
- * - Hỗ trợ đồng thời header x-ecorover-secret và Authorization: Bearer <idToken>
+ * - Bảo vệ các thao tác ghi bằng Firebase ID token và vai trò đang hoạt động.
  */
 
 const DEFAULT_DB_URL = 'https://ecorover-ai-default-rtdb.asia-southeast1.firebasedatabase.app';
 const DEFAULT_PROJECT_ID = 'ecorover-ai';
-const SOLE_SUPER_ADMIN_EMAIL = 'lehung14122610@gmail.com';
+
 const FIREBASE_JWKS_URL =
   'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
 const MAX_IMAGE_BASE64_BYTES = 150 * 1024; // Giới hạn 150KB
@@ -118,6 +118,7 @@ let cachedCryptoKey = {
 
 let cachedJwks = {
   keys: [],
+  fetchedAtMs: 0,
   expiresAtMs: 0
 };
 
@@ -244,7 +245,7 @@ async function getFirebaseAccessToken(env) {
     aud: 'https://oauth2.googleapis.com/token',
     iat: nowSec,
     exp: nowSec + 3600,
-    scope: 'https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/firebase.database'
+    scope: 'https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/firebase.database https://www.googleapis.com/auth/identitytoolkit'
   };
 
   const signingInput = `${base64UrlEncodeText(JSON.stringify(header))}.${base64UrlEncodeText(JSON.stringify(payload))}`;
@@ -267,8 +268,7 @@ async function getFirebaseAccessToken(env) {
   });
 
   if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Google OAuth2 token error (${res.status}): ${errText}`);
+    throw new Error(`Google OAuth2 token error (${res.status})`);
   }
 
   const data = await res.json();
@@ -297,7 +297,8 @@ async function getFirebaseJwks(forceRefresh = false) {
   const data = await res.json();
   cachedJwks = {
     keys: Array.isArray(data.keys) ? data.keys : [],
-    expiresAtMs: nowMs + Math.max(300, maxAgeSec) * 1000
+    fetchedAtMs: nowMs,
+    expiresAtMs: nowMs + maxAgeSec * 1000
   };
   return cachedJwks.keys;
 }
@@ -342,8 +343,8 @@ async function verifyFirebaseIdToken(idToken, env) {
 
   let keys = await getFirebaseJwks(false);
   let jwk = keys.find((k) => k.kid === header.kid);
-  if (!jwk) {
-    keys = await getFirebaseJwks(false);
+  if (!jwk && Date.now()-cachedJwks.fetchedAtMs>60000) {
+    keys = await getFirebaseJwks(true);
     jwk = keys.find((k) => k.kid === header.kid);
   }
   if (!jwk) {
@@ -359,11 +360,25 @@ async function verifyFirebaseIdToken(idToken, env) {
   );
 
   const signingInput = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
-  const signature = base64UrlDecodeToBytes(parts[2]);
+  let signature;
+  try { signature = base64UrlDecodeToBytes(parts[2]); }
+  catch { return {ok:false,status:401,error:'Invalid token signature'}; }
   const valid = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', publicKey, signature, signingInput);
 
   if (!valid) {
     return { ok: false, status: 401, error: 'Chữ ký Google ID Token không hợp lệ' };
+  }
+
+  const accountResponse = await fetch(
+    `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts:lookup`,
+    {method:'POST',signal:AbortSignal.timeout(5000),
+     headers:{Authorization:'Bearer '+await getFirebaseAccessToken(env),'Content-Type':'application/json'},
+     body:JSON.stringify({localId:[payload.sub]})});
+  if (!accountResponse.ok) throw new Error('Authentication service unavailable');
+  const account=(await accountResponse.json()).users?.find(u=>u.localId===payload.sub);
+  const validSince=Number(account?.validSince);
+  if (!account || account.disabled || !Number.isSafeInteger(validSince) || payload.auth_time<validSince) {
+    return {ok:false,status:401,error:'Firebase session revoked'};
   }
 
   return {
@@ -401,8 +416,7 @@ async function rtdbRequest(env, method, dbPath, { query = '', body = undefined, 
 
   if (createOnly && res.status === 412) return res.json();
   if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Firebase RTDB ${method} ${cleanPath} lỗi (${res.status}): ${text}`);
+    throw new Error(`Database request failed (${res.status})`);
   }
 
   return res.json();
@@ -432,7 +446,7 @@ function emailToRtdbKey(email) {
 }
 
 function getSoleSuperAdminEmail(env) {
-  return normalizeEmail((env && env.SUPER_ADMIN_EMAIL) || SOLE_SUPER_ADMIN_EMAIL);
+  return normalizeEmail(env?.SUPER_ADMIN_EMAIL || '');
 }
 
 function isSoleSuperAdminEmail(email, env) {
@@ -505,58 +519,16 @@ async function syncUserFromClaims(claims, env, extraProfile = {}) {
     preassigned = await rtdbRequest(env, 'GET', `/preassigned_roles/${emailToRtdbKey(email)}`);
   }
 
-  let role = existing ? normalizeRole(existing.role) : 'user';
-  // Chỉ duy nhất email Super Admin được phép giữ vai trò super_admin
-  if (!isRootSuper && role === 'super_admin') {
-    role = 'admin';
-  }
-  let permissions = existing ? normalizePermissions(role, existing.permissions) : normalizePermissions(role);
-
-  if (isRootSuper) {
-    role = 'super_admin';
-    permissions = normalizePermissions('super_admin');
-  } else if (preassigned && preassigned.role) {
-    const preRole = preassigned.role === 'super_admin' ? 'admin' : normalizeRole(preassigned.role);
-    if (!existing || ROLE_LEVELS[preRole] > ROLE_LEVELS[role]) {
-      role = preRole;
-      permissions = normalizePermissions(role, preassigned.permissions);
-    }
-  }
-
-  const displayName =
-    sanitizeText(extraProfile.display_name || claims.name, 80, '') ||
-    (existing && existing.display_name) ||
-    (email ? email.split('@')[0] : 'EcoRover User');
-
-  const photoUrl =
-    sanitizeText(extraProfile.photo_url || claims.picture, 400, '') ||
-    (existing && existing.photo_url) ||
-    '';
-
-  const status = isRootSuper ? 'active' : existing && existing.status === 'banned' ? 'banned' : 'active';
-
+  const hasGrant = preassigned?.role && normalizeEmail(preassigned.email) === email;
+  const role = isRootSuper ? 'super_admin' : (hasGrant ? normalizeRole(preassigned.role) : 'user');
+  const assignedRole = !isRootSuper && role === 'super_admin' ? 'admin' : role;
   const userDoc = {
-    uid,
-    email,
-    display_name: displayName,
-    photo_url: photoUrl,
-    role,
-    permissions,
-    status,
-    stealth_badge:
-      role === 'super_admin'
-        ? existing && existing.stealth_badge !== undefined
-          ? Boolean(existing.stealth_badge)
-          : true
-        : false,
-    provider: 'google',
-    created_at: (existing && existing.created_at) || nowIso,
-    last_login_at: nowIso,
-    updated_at: nowIso
+    uid, email, role:assignedRole, permissions:normalizePermissions(assignedRole,hasGrant ? preassigned.permissions : null),
+    status:'active', stealth_badge:isRootSuper, provider:'google', created_at:nowIso, updated_at:nowIso, last_login_at:nowIso,
+    display_name:sanitizeText(extraProfile.display_name || claims.name,80,email.split('@')[0]),
+    photo_url:sanitizeText(extraProfile.photo_url || claims.picture,400,'')
   };
-
-  await rtdbRequest(env, 'PUT', `/users/${uid}`, { body: userDoc });
-  return userDoc;
+  return rtdbRequest(env, 'PUT', `/users/${uid}`, { body: userDoc, createOnly: true });
 }
 
 async function authenticateRequest(request, env, { requiredRole = 'user', requiredPermission = null } = {}) {
@@ -1103,7 +1075,7 @@ async function handleAdminDeleteLog(request, env) {
 }
 
 /* ==========================================================================
-   CORE ECOROVER TELEMETRY HANDLERS (Tương thích 100% với x-ecorover-secret + Google Auth)
+   CORE ECOROVER TELEMETRY HANDLERS
    ========================================================================== */
 
 async function handleCreateSession(request, env) {
@@ -1198,13 +1170,9 @@ async function handleCreateLog(request, env) {
     return jsonResponse(request, auth.status, { ok: false, error: auth.error });
   }
 
-  let body = {};
-  try {
-    body = await request.json();
-  } catch {
-    return jsonResponse(request, 400, { ok: false, error: 'Invalid JSON body' });
-  }
-
+  let body;
+  try { body = await boundedJson(request); }
+  catch (status) { return jsonResponse(request,Number.isInteger(status) ? status : 400,{ok:false}); }
   const {status,...result}=await saveDrop(body,auth.user.uid,WASTE_CATALOG,rtdbRequest.bind(null,env));
   return jsonResponse(request,status,result);
 }
@@ -1264,12 +1232,15 @@ async function handleResetDemo(request, env) {
   }
 
   const resetSummary = createEmptySummary(new Date().toISOString());
+  const events=Object.values(await rtdbRequest(env,'GET','/drop_events') || {});
+  const simulated=Object.fromEntries(events.filter(e=>e.source==='SIMULATOR' && validEventId(e.event_id))
+    .map(e=>['drop_events/'+e.event_id+'/deleted',true]));
   // Dùng PATCH để chỉ xóa dữ liệu nhiệm vụ & logs, BẢO TOÀN danh sách users và audit_logs!
   await rtdbRequest(env, 'PATCH', '/', {
     body: {
       live_summary: resetSummary,
       mission_sessions: null,
-      drop_events: null, drop_images: null, collection_logs: null
+      ...simulated, collection_logs: null
     }
   });
 
@@ -1287,12 +1258,12 @@ async function handleResetDemo(request, env) {
   return jsonResponse(request, 200, {
     ok: true,
     message: 'Đã xóa toàn bộ dữ liệu mẫu trên Firebase RTDB.',
-    summary: resetSummary
+    summary: withDrops(resetSummary,events)
   });
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
       const origin = request.headers.get('Origin');
       if (origin && !isAllowedOrigin(origin)) {
@@ -1347,7 +1318,7 @@ export default {
 
       if ((request.method === 'POST' && ['/api/ai/er2-snapshot','/api/ai/assistant'].includes(pathname)) ||
           (request.method === 'GET' && pathname === '/api/ai/quota')) {
-        return await handleAi(request, env, pathname, {authenticateRequest, rtdbRequest, jsonResponse});
+        return await handleAi(request, env, pathname, {authenticateRequest, rtdbRequest, jsonResponse}, ctx);
       }
 
       // Core EcoRover telemetry endpoints
@@ -1366,7 +1337,7 @@ export default {
 
       return jsonResponse(request, 404, {
         ok: false,
-        error: `Endpoint không tồn tại: ${request.method} ${pathname}`
+        error: 'Unknown endpoint'
       });
     } catch (err) {
       return jsonResponse(request, 500, {

@@ -7,7 +7,6 @@
  */
 (function () {
   const cfg = window.ECOROVER_CONFIG || {};
-  const SOLE_SUPER_ADMIN_EMAIL = 'lehung14122610@gmail.com';
   const STEALTH_PREF_KEY = 'ecorover_stealth_badge_pref';
 
   const DEFAULT_PERMS = {
@@ -32,19 +31,6 @@
 
   function normalizeEmail(email) {
     return String(email || '').trim().toLowerCase();
-  }
-
-  function isRootSuperEmail(email) {
-    return normalizeEmail(email) === SOLE_SUPER_ADMIN_EMAIL;
-  }
-
-  function readLocalStealthPref() {
-    try {
-      const v = localStorage.getItem(STEALTH_PREF_KEY);
-      if (v === 'false') return false;
-      if (v === 'true') return true;
-    } catch {}
-    return true;
   }
 
   function emitChange() {
@@ -135,8 +121,7 @@
 
   function buildFallbackUserFromFirebase(fbUser) {
     const email = normalizeEmail(fbUser.email);
-    const rootSuper = isRootSuperEmail(email);
-    const role = rootSuper ? 'super_admin' : 'user';
+    const role = 'user';
     return {
       uid: fbUser.uid,
       email,
@@ -145,7 +130,7 @@
       role,
       permissions: { ...DEFAULT_PERMS[role] },
       status: 'active',
-      stealth_badge: rootSuper ? readLocalStealthPref() : false,
+      stealth_badge: false,
       synced_with_worker: false
     };
   }

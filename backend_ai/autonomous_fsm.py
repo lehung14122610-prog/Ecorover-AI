@@ -479,7 +479,7 @@ class AutonomousFSM:
                         self.record_ai_event("HYBRID", self.last_action_note, "warn")
             else:
                 self.active_engine = "OFFLINE_YOLO"
-                if er2_det.get("in_cooldown") or er2_det.get("rate_limited"):
+                if er2_det.get("rate_limited"):
                     cd = er2_det.get("cooldown_remaining_sec", 25)
                     self.last_action_note = f"ER-2 dính 429 -> Hồi chiêu {cd:.0f}s, chạy 100% bằng OpenVINO!"
                     self.record_ai_event("ER2", f"⚠ 429 Quota -> Hồi chiêu {cd:.0f}s, tiếp tục 100% OpenVINO", "err")
@@ -516,6 +516,7 @@ class AutonomousFSM:
         if not self.gemini.is_configured() or self.gemini.get_er2_cooldown_remaining() > 0:
             return False
         if self.gemini.calls_used >= self.gemini.max_calls:
+            self.active_engine = "OFFLINE_YOLO"
             return False
         if self.is_er2_periodic_in_flight():
             return False

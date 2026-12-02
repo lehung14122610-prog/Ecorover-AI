@@ -1,4 +1,5 @@
 """Install team-supplied weights from a trusted HTTPS URL and SHA-256 digest."""
+
 import hashlib
 import os
 from pathlib import Path
@@ -19,40 +20,59 @@ def ensure_model(target, url, expected, token=None, opener=None):
         raise ValueError("Configure the team's MODEL_SHA256")
     if target.exists():
         with target.open("rb") as f:
-            if hashlib.file_digest(f,"sha256").hexdigest() != expected.lower():
-                raise ValueError("Existing model SHA-256 mismatch; existing file preserved")
+            if hashlib.file_digest(f, "sha256").hexdigest() != expected.lower():
+                raise ValueError(
+                    "Existing model SHA-256 mismatch; existing file preserved"
+                )
         return target
     if urlsplit(url).scheme != "https" or not urlsplit(url).hostname:
         raise ValueError("Configure the team's HTTPS MODEL_URL")
-    target.parent.mkdir(parents=True,exist_ok=True)
-    request=Request(url,headers={"Authorization":"Bearer "+token} if token else {})
-    tmp=None
+    target.parent.mkdir(parents=True, exist_ok=True)
+    request = Request(
+        url, headers={"Authorization": "Bearer " + token} if token else {}
+    )
+    tmp = None
     try:
-        with (opener or build_opener(NoRedirect()).open)(request,timeout=45) as source:
-            with tempfile.NamedTemporaryFile(dir=target.parent,delete=False) as out:
-                tmp=Path(out.name)
-                sha=hashlib.sha256()
-                while chunk:=source.read(1<<20):
+        with (opener or build_opener(NoRedirect()).open)(request, timeout=45) as source:
+            with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as out:
+                tmp = Path(out.name)
+                sha = hashlib.sha256()
+                while chunk := source.read(1 << 20):
                     sha.update(chunk)
                     out.write(chunk)
-        if sha.hexdigest()!=expected.lower():
+        if sha.hexdigest() != expected.lower():
             raise ValueError("Download SHA-256 mismatch")
-        os.link(tmp,target)
+        os.link(tmp, target)
         return target
     finally:
-        if tmp: tmp.unlink(missing_ok=True)
+        if tmp:
+            tmp.unlink(missing_ok=True)
 
 
-if __name__=="__main__":
+if __name__ == "__main__":
     from dotenv import load_dotenv
-    root=Path(__file__).resolve().parent
-    load_dotenv(root/".env")
+
+    root = Path(__file__).resolve().parent
+    load_dotenv(root / ".env")
     try:
-        path=root/os.getenv("YOLO_MODEL_PATH","models/best.pt")
-        digest=os.getenv("MODEL_SHA256","")
+        path = root / os.getenv("YOLO_MODEL_PATH", "models/best.pt")
+        digest = os.getenv("MODEL_SHA256", "")
         if path.is_file() and not digest:
-            print("Using existing team-supplied weights; checksum not configured:",path)
+            print(
+                "Using existing team-supplied weights; checksum not configured:", path
+            )
         else:
-            print(ensure_model(path,os.getenv("MODEL_URL",""),digest,os.getenv("MODEL_DOWNLOAD_TOKEN")))
+            print(
+                ensure_model(
+                    path,
+                    os.getenv("MODEL_URL", ""),
+                    digest,
+                    os.getenv("MODEL_DOWNLOAD_TOKEN"),
+                )
+            )
     except Exception as exc:
-        raise SystemExit(str(exc) if isinstance(exc,ValueError) else "Download failed; check source and team authorization")
+        raise SystemExit(
+            str(exc)
+            if isinstance(exc, ValueError)
+            else "Download failed; check source and team authorization"
+        )
