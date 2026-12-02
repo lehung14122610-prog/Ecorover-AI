@@ -10,8 +10,6 @@ export {AiBudget} from './ai.js';
  * - Bảo vệ các thao tác ghi bằng Firebase ID token và vai trò đang hoạt động.
  */
 
-const DEFAULT_DB_URL = 'https://ecorover-ai-default-rtdb.asia-southeast1.firebasedatabase.app';
-const DEFAULT_PROJECT_ID = 'ecorover-ai';
 
 const FIREBASE_JWKS_URL =
   'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
@@ -322,7 +320,8 @@ async function verifyFirebaseIdToken(idToken, env) {
     return { ok: false, status: 401, error: 'JWT thiếu alg RS256 hoặc kid' };
   }
 
-  const projectId = (env.FIREBASE_PROJECT_ID || DEFAULT_PROJECT_ID).trim();
+  const projectId = env.FIREBASE_PROJECT_ID?.trim();
+  if (!projectId) throw new Error("Firebase project is not configured");
   const nowSec = Math.floor(Date.now() / 1000);
 
   if (payload.aud !== projectId) {
@@ -376,7 +375,7 @@ async function verifyFirebaseIdToken(idToken, env) {
      body:JSON.stringify({localId:[payload.sub]})});
   if (!accountResponse.ok) throw new Error('Authentication service unavailable');
   const account=(await accountResponse.json()).users?.find(u=>u.localId===payload.sub);
-  const validSince=Number(account?.validSince);
+  const validSince=Number(account?.validSince ?? 0);
   if (!account || account.disabled || !Number.isSafeInteger(validSince) || payload.auth_time<validSince) {
     return {ok:false,status:401,error:'Firebase session revoked'};
   }
@@ -395,7 +394,8 @@ async function verifyFirebaseIdToken(idToken, env) {
 }
 
 function getDbBaseUrl(env) {
-  return (env.FIREBASE_DATABASE_URL || DEFAULT_DB_URL).replace(/\/+$/, '');
+  if (!env.FIREBASE_DATABASE_URL) throw new Error('Firebase database is not configured');
+  return env.FIREBASE_DATABASE_URL.replace(/\/+$/, '');
 }
 
 async function rtdbRequest(env, method, dbPath, { query = '', body = undefined, createOnly = false } = {}) {

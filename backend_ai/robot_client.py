@@ -56,6 +56,7 @@ class RobotClient:
         self.pending = self.last_actuation = self.last_fault = None
         self.last_cmd = self.last_reply = ""
         self.last_ts = 0.0
+        self.last_ack_at = 0.0
 
     async def connect(self):
         self.generation += 1
@@ -231,6 +232,7 @@ class RobotClient:
                                 raise ValueError("Missing stop epoch")
                             self.epoch = epoch
             self._apply_ack(cmd, reply)
+            self.last_ack_at = time.monotonic()
             return self.record(cmd, reply, "completed")
         except (ValueError, KeyError, httpx.HTTPError, TimeoutError) as exc:
             if generation != self.generation:
@@ -291,7 +293,7 @@ class RobotClient:
             esp32_ip=self.esp32_ip,
             network=self.network,
             video_source=video_source(self.mode, self.esp32_ip),
-            connected=self.connected,
+            connected=self.connected and time.monotonic() - self.last_ack_at < 2,
             safety_blocked=self.latched
             or (physical and not (self.camera_ready() and self.sensors_ok())),
             pending=self.pending,

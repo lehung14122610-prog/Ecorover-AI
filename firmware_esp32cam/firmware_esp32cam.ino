@@ -15,13 +15,13 @@ WebServer api(80);
 HardwareSerial nano(1);
 String epoch, ack, uartLine, networkMode;
 uint32_t seq=0, wireId=0, sentAt=0, lastPoll=0, heartbeatAt=0;
-bool pending=false, uartOverflow=false, cameraReady=false;
+bool pending=false, uartOverflow=false, cameraReady=false, sessionOpen=false;
 httpd_handle_t streamer=nullptr;
 String nextEpoch() {
   char buf[9]; snprintf(buf,sizeof(buf),"%08lx",(unsigned long)esp_random()); return String(buf);
 }
 void invalidate() {
-  epoch=nextEpoch(); seq=0; pending=false; ack="";
+  epoch=nextEpoch(); seq=0; pending=false; sessionOpen=false; ack="";
   nano.print("4294967294 S\n");
 }
 void replyHttp(int code,const String &body) {
@@ -47,9 +47,9 @@ void handleCmd() {
   if (!idText.length() || idText.length()>9 || !validCmd(c)) { replyHttp(400,"ERR:COMMAND"); return; }
   for (size_t i=0;i<idText.length();i++) if (!isDigit(idText[i])) {replyHttp(400,"ERR:SEQ"); return;}
   uint32_t id=idText.toInt();
-  if (!id || (c!="S" && (api.arg("epoch")!=epoch || id<=seq))) { replyHttp(409,"ERR:STALE"); return; }
+  if (!id || (c!="S" && (!sessionOpen || api.arg("epoch")!=epoch || id<=seq))) { replyHttp(409,"ERR:STALE"); return; }
   if (pending && c!="S") { replyHttp(409,"ERR:BUSY"); return; }
-  if (c=="S") epoch=nextEpoch();
+  if (c=="S") { epoch=nextEpoch(); sessionOpen=true; }
   seq=id;
   // Separate wire sequence prevents a late reply from matching a new laptop session.
   if (++wireId>=4000000000UL) wireId=1;
@@ -59,7 +59,7 @@ void handleCmd() {
 }
 void result() {
   if (api.arg("epoch")!=epoch || api.arg("seq")!=String(seq)) { replyHttp(409,"ERR:STALE"); return; }
-  lastPoll=millis();
+  if (pending) lastPoll=millis();
   replyHttp(pending ? 202 : 200,pending ? "PENDING":ack);
 }
 void serviceUart() {
@@ -76,7 +76,8 @@ void serviceUart() {
     }
     uartLine=""; uartOverflow=false;
   }
-  if (pending && (millis()-sentAt>1800 || millis()-lastPoll>450)) {
+  if ((sessionOpen && millis()-lastPoll>1000) ||
+      (pending && (millis()-sentAt>1800 || millis()-lastPoll>450))) {
     invalidate(); return;
   }
   if (pending && millis()-heartbeatAt>200) {

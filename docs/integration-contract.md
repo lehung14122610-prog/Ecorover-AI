@@ -17,3 +17,5 @@ Home origin is the robot pose when connected at the station. Dead reckoning inte
 Cockpit consumes /ws/telemetry. Unknown quota and stale sensor values display explicitly. Only the separate mock canvas simulates locally. The Live gallery tags simulated evidence.
 
 The Worker checks Firebase account disabled/validSince, current role and membership before admission. Concurrent reconnect and emergency STOP invalidate the reconnect intent. A demo reset keeps confirmed physical event IDs and their evidence; deleted simulator events keep tombstones against later retries.
+
+An idle bridge control epoch expires after one second. Late commands then fail even when the laptop STOP packet was lost during Wi-Fi disconnection. The Nano drive watchdog remains independent at about 500 ms.

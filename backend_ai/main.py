@@ -651,6 +651,8 @@ class ConnectRequest(BaseModel):
 @app.post("/api/robot/connect")
 async def connect_robot(req: ConnectRequest):
     global camera_stream
+    if _connection_lock.locked():
+        raise HTTPException(409,"Connection check already running")
     async with _connection_lock:
         if robot_client.mode == "SIMULATOR":
             if req.esp32_ip:
