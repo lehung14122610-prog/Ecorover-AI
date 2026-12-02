@@ -121,6 +121,14 @@
       ? existingApps[0]
       : appMod.initializeApp(cfg.FIREBASE_CONFIG);
     authState.firebaseAuth = authMod.getAuth(authState.firebaseApp);
+    if (['localhost','127.0.0.1'].includes(location.hostname) && location.port==='5500') {
+      authMod.onIdTokenChanged(authState.firebaseAuth, async user => {
+        const token=user ? await user.getIdToken() : '';
+        await fetch('http://127.0.0.1:8000/api/member-session',{
+          method:'POST',headers:token ? {Authorization:'Bearer '+token} : {}
+        }).catch(()=>{});
+      });
+    }
     authState._authMod = authMod;
     return authState.firebaseAuth;
   }

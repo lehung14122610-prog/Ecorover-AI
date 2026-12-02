@@ -19,9 +19,10 @@ from typing import Any
 import cv2
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 import numpy as np
 from pydantic import BaseModel
 
@@ -413,7 +414,7 @@ robot_client.camera_ready = lambda: camera_stream.fresh()
 _connection_lock = asyncio.Lock()
 gemini_engine = GeminiER2Engine()
 local_vision = LocalVisionEngine()
-cloud_sync = CloudSyncClient()
+cloud_sync = CloudSyncClient(worker=gemini_engine.worker)
 ws_hub = TelemetryHub()
 
 _bg_vision_stop = threading.Event()
@@ -458,6 +459,7 @@ def build_status_payload() -> dict[str, Any]:
         "yolo_error": vis_health["yolo_error"],
         "raw_top": vis_health["raw_top"],
         "robot": robot_client.get_state(),
+        "sync_queue": cloud_sync.pending(),
         "fsm": fsm_controller.get_state(),
         "ai_quota": gemini_engine.get_quota_state(),
         "camera": {
@@ -534,10 +536,12 @@ async def lifespan(_app: FastAPI):
     _bg_vision_thread = threading.Thread(target=_background_offline_vision_loop, daemon=True)
     _bg_vision_thread.start()
     _hybrid_preview_task = asyncio.create_task(_hybrid_preview_er2_scheduler())
+    delivery = asyncio.create_task(cloud_sync.run())
     monitor = asyncio.create_task(monitor_robot())
     yield
+    delivery.cancel()
     monitor.cancel()
-    await asyncio.gather(monitor, return_exceptions=True)
+    await asyncio.gather(monitor, delivery, return_exceptions=True)
     if _hybrid_preview_task and not _hybrid_preview_task.done():
         _hybrid_preview_task.cancel()
         try:
@@ -562,6 +566,30 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+LOCAL_UI = {"http://localhost:5500", "http://127.0.0.1:5500"}
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost","127.0.0.1","testserver"])
+
+@app.middleware("http")
+async def local_cockpit(request, call_next):
+    origin=request.headers.get("origin")
+    if origin and origin not in LOCAL_UI:
+        return JSONResponse({"ok":False},status_code=403)
+    return await call_next(request)
+
+
+@app.post("/api/member-session")
+async def member_session(request: Request):
+    if request.headers.get("origin") not in LOCAL_UI:
+        raise HTTPException(403,"Local cockpit required")
+    bearer=request.headers.get("Authorization","")
+    gemini_engine.worker.token=bearer[7:] if bearer.startswith("Bearer ") else ""
+    if gemini_engine.worker.token:
+        await gemini_engine.sync_quota_from_worker()
+    else:
+        gemini_engine.known=False
+    return {"ok":True,"cloud_ready":gemini_engine.known}
 
 
 class CmdRequest(BaseModel):

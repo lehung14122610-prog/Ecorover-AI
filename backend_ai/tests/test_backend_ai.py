@@ -405,7 +405,7 @@ async def test_hybrid_periodic_10s_nonblocking_handoff_and_skip_grab_drop():
         robot,
         er2,
         local_vis,
-        DummyCloud(secret="c" * 32),
+        DummyCloud(),
         default_engine="HYBRID",
         hybrid_er2_interval_sec=10.0,
     )
@@ -522,7 +522,7 @@ async def test_hybrid_periodic_er2_simulated_429_does_not_block_openvino():
         robot,
         er2,
         local_vis,
-        CloudSyncClient(secret="c" * 32),
+        CloudSyncClient(),
         default_engine="HYBRID",
         hybrid_er2_interval_sec=0.05,
     )

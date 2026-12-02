@@ -1,12 +1,19 @@
 """
 EcoRover AI — Nén ảnh bằng chứng JPEG 320x240 (< 45KB) Base64 và đồng bộ lên Cloudflare Worker.
-Gửi POST <WORKER_URL>/api/logs kèm header x-ecorover-secret.
+SQLite outbox and Firebase-authenticated delivery.
 Hỗ trợ đầy đủ loại rác `paper` (ước tính 5g giấy, giảm 7.5g CO2 = 5 * 1.5).
 """
 from __future__ import annotations
 
 import base64
+import asyncio
+import json
 import os
+from pathlib import Path
+import sqlite3
+import uuid
+from contextlib import closing
+from worker_client import WorkerClient
 import time
 from typing import Any
 
@@ -72,103 +79,63 @@ def compress_frame_base64_320x240(
 
 
 class CloudSyncClient:
-    def __init__(
-        self,
-        worker_url: str | None = None,
-        fallback_worker_url: str | None = None,
-        secret: str | None = None,
-    ) -> None:
-        self.worker_url = (
-            worker_url if worker_url is not None else os.getenv("WORKER_URL", "http://127.0.0.1:8787")
-        ).rstrip("/")
-        self.fallback_worker_url = (
-            fallback_worker_url
-            if fallback_worker_url is not None
-            else os.getenv("WORKER_FALLBACK_URL", "")
-        ).rstrip("/")
-        self.secret = (secret if secret is not None else os.getenv("ECOROVER_SECRET", "")).strip()
-        self.last_sync: dict[str, Any] | None = None
+    def __init__(self, worker=None, db_path=None):
+        self.worker = worker or WorkerClient()
+        self.path = Path(db_path or os.getenv("OUTBOX_PATH") or Path(__file__).with_name("outbox.sqlite3"))
+        self.last_sync = None
+        self.lock = asyncio.Lock()
 
-    async def push_collection_log(
-        self,
-        frame_bgr: np.ndarray,
-        waste_type: str = "plastic_bottle",
-        confidence: float = 0.95,
-        session_id: str | None = None,
-        source: str = "backend_ai_auto",
-        note: str = "Autonomous 5-Phase Drop Completed",
-    ) -> dict[str, Any]:
-        norm_type = normalize_waste_type(waste_type)
-        impact = WASTE_IMPACT_ESTIMATES[norm_type]
-        image_base64, byte_size = compress_frame_base64_320x240(frame_bgr)
+    def _open(self):
+        db = sqlite3.connect(self.path,timeout=5)
+        db.execute("CREATE TABLE IF NOT EXISTS outbox (event_id TEXT PRIMARY KEY, payload TEXT NOT NULL, attempts INTEGER DEFAULT 0, next_try REAL DEFAULT 0)")
+        return db
 
-        if not self.secret:
-            result = {
-                "ok": False,
-                "error": "Thiếu ECOROVER_SECRET trong backend_ai/.env",
-                "waste_type": norm_type,
-                "byte_size": byte_size,
-                "timestamp": time.time(),
-            }
-            self.last_sync = result
-            return result
+    def pending(self):
+        if not self.path.exists(): return 0
+        with closing(self._open()) as db:
+            return db.execute("SELECT count(*) FROM outbox").fetchone()[0]
 
-        payload: dict[str, Any] = {
-            "waste_type": norm_type,
-            "weight_grams": impact["weight_grams"],
-            "co2_grams": impact["co2_grams"],
-            "confidence": round(float(confidence), 3),
-            "source": source,
-            "note": str(note or "").strip()[:240],
-            "image_base64": image_base64,
-        }
-        if session_id:
-            payload["session_id"] = session_id
+    def _queue(self, frame, fields):
+        image,size=compress_frame_base64_320x240(frame)
+        fields["image_base64"]=image
+        with closing(self._open()) as db, db:
+            db.execute("INSERT INTO outbox (event_id,payload) VALUES (?,?)",
+                       (fields["event_id"],json.dumps(fields,ensure_ascii=False)))
+        return {"ok":True,"status":"queued","event_id":fields["event_id"],"byte_size":size}
 
-        headers = {
-            "Content-Type": "application/json",
-            "x-ecorover-secret": self.secret,
-        }
+    async def push_collection_log(self, frame_bgr, waste_type, confidence, session_id=None,
+                                  source="ESP32_HTTP", note="", *, drop_ack):
+        if drop_ack != "DONE:DROP" or waste_type not in ("plastic_bottle","aluminum_can","paper"):
+            raise ValueError("Validated drop and class required")
+        fields=dict(event_id=str(uuid.uuid4()),drop_ack=drop_ack,waste_type=waste_type,source=source,
+                    confidence=confidence,session_id=session_id,note=note[:240],captured_ms=int(time.time()*1000))
+        self.last_sync=await asyncio.to_thread(self._queue,frame_bgr,fields)
+        return self.last_sync
 
-        targets = [self.worker_url]
-        if self.fallback_worker_url and self.fallback_worker_url != self.worker_url:
-            targets.append(self.fallback_worker_url)
-
-        last_err = ""
-        for base in targets:
-            if not base:
-                continue
-            endpoint = f"{base}/api/logs"
+    async def flush_one(self):
+        if not self.worker.configured() or not self.path.exists(): return False
+        async with self.lock:
+            with closing(self._open()) as db:
+                row=db.execute("SELECT event_id,payload,attempts FROM outbox WHERE next_try<=? ORDER BY rowid LIMIT 1",(time.time(),)).fetchone()
+            if not row: return False
+            event_id,payload,attempts=row
             try:
-                async with httpx.AsyncClient(timeout=8.0) as client:
-                    resp = await client.post(endpoint, headers=headers, json=payload)
-                data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-                if resp.status_code in (200, 201) and data.get("ok"):
-                    result = {
-                        "ok": True,
-                        "endpoint": endpoint,
-                        "waste_type": norm_type,
-                        "weight_grams": impact["weight_grams"],
-                        "co2_grams": impact["co2_grams"],
-                        "byte_size": byte_size,
-                        "kb_size": round(byte_size / 1024, 1),
-                        "log_id": (data.get("log") or {}).get("log_id"),
-                        "session_id": (data.get("session") or {}).get("session_id"),
-                        "total_items": (data.get("session") or {}).get("total_items"),
-                        "timestamp": time.time(),
-                    }
-                    self.last_sync = result
-                    return result
-                last_err = f"HTTP {resp.status_code}: {data.get('error') or resp.text[:120]}"
-            except Exception as exc:
-                last_err = f"{endpoint} -> {exc}"
+                res=await self.worker.call("POST","/api/logs",json.loads(payload))
+                res.raise_for_status()
+                data=res.json()
+                if not data.get("ok") or data.get("event_id") != event_id:
+                    raise ValueError("Unconfirmed delivery")
+            except (httpx.HTTPError,ValueError):
+                with closing(self._open()) as db, db:
+                    db.execute("UPDATE outbox SET attempts=attempts+1,next_try=? WHERE event_id=?",
+                               (time.time()+min(300,2**min(attempts+1,8)),event_id))
+                self.last_sync={"ok":False,"status":"retry","event_id":event_id}
+                return False
+            with closing(self._open()) as db, db:
+                db.execute("DELETE FROM outbox WHERE event_id=?",(event_id,))
+            self.last_sync={"ok":True,"status":"delivered","event_id":event_id}
+            return True
 
-        result = {
-            "ok": False,
-            "error": last_err or "Không thể kết nối Worker API",
-            "waste_type": norm_type,
-            "byte_size": byte_size,
-            "timestamp": time.time(),
-        }
-        self.last_sync = result
-        return result
+    async def run(self):
+        while True:
+            await asyncio.sleep(.2 if await self.flush_one() else 2)

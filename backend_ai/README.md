@@ -1,9 +1,9 @@
-# Backend AI — EcoRover AI (Chặng 2: Gemini Robotics-ER 2 & Tự Hành 5 Pha)
+# EcoRover laptop backend
 
-Máy chủ Python **FastAPI (cổng `8000`)** điều khiển thị giác máy tính và chu trình tự hành 5 pha cho xe EcoRover AI:
+Run start_ai.bat from the repository root. The launcher creates an isolated Python environment, preserves an existing backend_ai/.env, checks the trained weights and starts a loopback FastAPI service on 8000 and a web server on 5500. start_local.bat serves only the web UI. Either launcher accepts --smoke to health-check routes and exit. The owner provisions the Worker separately.
 
-- **`robot_client.py`**: Chuẩn hóa tập lệnh UART (`F, B, L, R, S, G, D, Q, C0, C1, C2, P<10..170>`), hỗ trợ chế độ giả lập `SIMULATOR` (`OK:CAM`, `DONE:GRAB`, `DONE:DROP`) và `ESP32_HTTP` (`GET http://<ESP32_IP>/cmd?c=...`).
-- **`gemini_er2.py`**: Sử dụng SDK `google-genai`, tự nhận diện tiền tố khóa (`AQ.` → Vertex AI, `AIza` → AI Studio), chế độ `ER2_SNAPSHOT` (`gemini-robotics-er-2-preview`, `thinking_level="MEDIUM"`, ép trả JSON + rate-limit + chặn trần lượt gọi) và chuẩn bị sẵn `ER2_LIVE` (`gemini-robotics-er-2-streaming-preview`).
-- **`vision_local.py` & `generate_aruco.py`**: Dự phòng ngoại tuyến `OFFLINE_YOLO` (`yolov8n.pt`, tự động bật CUDA nếu khả dụng, lọc `bottle`/`cup` `conf >= 0.65`) kết hợp OpenCV ArUco (`DICT_4X4_50`, `ID=0`, sinh ảnh in `assets/aruco_zone_id0.png` 600×600px).
-- **`autonomous_fsm.py` & `cloud_sync.py`**: Chu trình 5 pha (`PAN_SCAN_TRASH` → `ALIGN_BODY_TO_CAM` → `APPROACH_AND_GRAB` vùng 35%–65% / `ymax>=0.82` → `PAN_FIND_ZONE` → `RETURN_AND_DROP`), nén ảnh bằng chứng JPEG `320×240` (`< 45KB`) đẩy lên Cloudflare Worker và hỗ trợ `emergency_stop()`.
-- **`main.py`**: Cung cấp `GET /api/status`, `GET /video_feed` (MJPEG + HUD), `WS /ws/telemetry`, `POST /api/cmd`, `/api/auto-hunt`, `/api/prompt`, `/api/emergency-stop`, `/api/test-single-frame`.
+For a fresh machine the team must supply its trained best.pt or an authorized HTTPS MODEL_URL and MODEL_SHA256 from the model owner. Set YOLO_MODEL_PATH if stored elsewhere. A short-lived MODEL_DOWNLOAD_TOKEN can be supplied through the process environment. For distribution, set a SHA-256 even for local files. Downloads reject redirects and mismatches, and preserve any existing file. Training weights and the distribution endpoint were absent in the source repository.
+
+Set WORKER_URL, open the local cockpit and sign in with the assigned Google account. The local page forwards the current Firebase ID token to backend memory on token changes. Without a browser, use FIREBASE_ID_TOKEN_FILE and refresh its contents before expiry. No Gemini key or service account belongs on member machines. Select HYBRID after authorization. OFFLINE_YOLO uses the same trained weights and local OpenVINO device selection without a cloud session.
+
+SIMULATOR is the default. For the real rover set ROBOT_MODE=ESP32_HTTP, select ROBOT_NETWORK=AP or STA, set ESP32_STA_IP if needed, restart and explicitly connect in Cockpit. See [integration contract](../docs/integration-contract.md) and firmware wiring before bench testing. The local SQLite outbox retains evidence across network loss and process restarts. SIMULATOR events do not add to physical totals.

@@ -843,7 +843,7 @@ class AutonomousFSM:
                             waste_type=self.locked_waste_type,
                             confidence=self.locked_confidence,
                             session_id=self.session_id,
-                            source=f"auto_{self.active_engine.lower()}",
+                            source=self.robot.mode, drop_ack=drop_res["reply"],
                             note=drop_note,
                         )
                         self.locked_reason = ""

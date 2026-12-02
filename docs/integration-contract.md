@@ -9,3 +9,5 @@ ESP32_HTTP gets its address from robot_config.py (AP/STA profile, optional ESP32
 Bridge /cmd accepts c, seq, epoch. GET /health returns protocol, network, epoch. /cmd or /result returns 202 while the correlated Nano reply is pending; final HTTP 200 contains the exact reply and X-Rover-Seq / X-Rover-Epoch. STOP preempts, changes epoch and invalidates queued movement. Firmware must reject out-of-order requests and discard late UART replies. V = slow forward, H = heartbeat, T = LINE:00000..11111, Q = DIST:2..400. Sensor failure is ERR, never zero.
 
 Nano and ESP firmware implement protocol v1. See [Nano pin map](../firmware_nano/README.md) and [ESP bridge](../firmware_esp32cam/README.md).
+
+Collection delivery: DONE:DROP creates one UUID and JPEG in local SQLite. A single delivery task retries with capped exponential backoff. Worker /api/logs uses Firebase conditional creation for the content-addressed image followed by immutable event metadata. Statistics combine existing summaries and unique physical events. The simulator is labelled and excluded from physical totals. Live uses the Worker projection.

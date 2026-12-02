@@ -253,85 +253,6 @@
     liveState.fallbackTimer = setInterval(fetchLiveFromWorker, 4000);
   }
 
-  // Chính: Nghe Realtime qua Firebase JS SDK v13 (onValue)
-  async function startFirebaseV13Realtime() {
-    if (window.location.protocol === 'file:' || !cfg.FIREBASE_CONFIG) {
-      activateRestFallback();
-      return;
-    }
-
-    let gotFirstSnapshot = false;
-    const fallbackWatchdog = setTimeout(() => {
-      if (!gotFirstSnapshot) {
-        activateRestFallback();
-      }
-    }, 4500);
-
-    try {
-      const [{ initializeApp, getApps }, { getDatabase, ref, query, orderByKey, limitToLast, onValue }] =
-        await Promise.all([
-          import('https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js'),
-          import('https://www.gstatic.com/firebasejs/13.4.0/firebase-database.js')
-        ]);
-
-      const apps = getApps();
-      const app = apps.length ? apps[0] : initializeApp(cfg.FIREBASE_CONFIG);
-      const db = getDatabase(app);
-
-      const summaryRef = ref(db, 'live_summary');
-      const logsQuery = query(ref(db, 'collection_logs'), orderByKey(), limitToLast(20));
-
-      onValue(
-        summaryRef,
-        (snapshot) => {
-          gotFirstSnapshot = true;
-          clearTimeout(fallbackWatchdog);
-          if (liveState.fallbackTimer) {
-            clearInterval(liveState.fallbackTimer);
-            liveState.fallbackTimer = null;
-          }
-          updateConnBadge('rtdb');
-          const val = snapshot.val();
-          liveState.summary = val || {
-            active_session_id: null,
-            active_session_name: null,
-            total_items: 0,
-            total_plastic_grams: 0,
-            total_co2_grams: 0,
-            by_type: {}
-          };
-          renderAll();
-        },
-        () => {
-          activateRestFallback();
-        }
-      );
-
-      onValue(
-        logsQuery,
-        (snapshot) => {
-          gotFirstSnapshot = true;
-          const val = snapshot.val();
-          if (!val) {
-            liveState.logs = [];
-          } else {
-            liveState.logs = Object.values(val)
-              .filter((x) => x && typeof x === 'object')
-              .sort((a, b) => Number(b.timestamp_ms || 0) - Number(a.timestamp_ms || 0))
-              .slice(0, 20);
-          }
-          renderAll();
-        },
-        () => {
-          activateRestFallback();
-        }
-      );
-    } catch {
-      clearTimeout(fallbackWatchdog);
-      activateRestFallback();
-    }
-  }
-
   // Tạo Mã QR trực tiếp trên trình duyệt
   function openQrModal() {
     const liveUrl = window.location.href;
@@ -393,6 +314,6 @@
     bindEvents();
     renderAll();
     await resolveApiBase();
-    startFirebaseV13Realtime();
+    activateRestFallback();
   });
 })();

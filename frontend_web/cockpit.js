@@ -1010,62 +1010,6 @@
     }
   }
 
-  async function captureAndSendLog() {
-    const headers = await getWriteHeadersOrWarn();
-    if (!headers) return;
-
-    els.captureLogBtn.disabled = true;
-    try {
-      const imageBase64 = captureCompressedJpeg320x240();
-      const byteSize = new TextEncoder().encode(imageBase64).byteLength;
-      const kbStr = (byteSize / 1024).toFixed(1);
-      const wasteType = els.wasteTypeSelect.value || 'plastic_bottle';
-
-      els.capturePreviewBox.innerHTML = `
-        <img src="${imageBase64}" alt="Snapshot 320x240" class="capture-thumb" />
-        <div class="capture-meta">
-          <strong>320×240 JPEG</strong>
-          <span>Size: ${kbStr} KB (&lt;150KB)</span>
-          <span>Source: ${state.videoSource.toUpperCase()}</span>
-        </div>
-      `;
-
-      const res = await fetch(`${state.apiBase}/api/logs`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          session_id: state.sessionId || undefined,
-          waste_type: wasteType,
-          confidence: 0.96,
-          source: state.videoSource,
-          image_base64: imageBase64
-        })
-      });
-
-      const data = await res.json();
-      if (!res.ok || !data.ok) {
-        throw new Error(data.error || `HTTP ${res.status}`);
-      }
-
-      if (data.session) {
-        state.sessionId = data.session.session_id;
-        state.sessionTitle = data.session.title;
-        state.stats = {
-          items: Number(data.session.total_items || 0),
-          plastic: Number(data.session.total_plastic_grams || 0),
-          co2: Number(data.session.total_co2_grams || 0)
-        };
-        renderSessionBadge();
-        renderStats();
-      }
-      setToast(`${i18n().t('msgLogSaved')} (${kbStr} KB)`);
-    } catch (err) {
-      setToast(err.message, true);
-    } finally {
-      els.captureLogBtn.disabled = false;
-    }
-  }
-
   async function resetDemoData() {
     const headers = await getWriteHeadersOrWarn();
     if (!headers) return;
@@ -1210,7 +1154,7 @@
     }
 
     els.newSessionBtn.addEventListener('click', createNewSession);
-    els.captureLogBtn.addEventListener('click', captureAndSendLog);
+
     els.resetDemoBtn.addEventListener('click', resetDemoData);
 
     window.addEventListener('ecorover:langchange', () => {

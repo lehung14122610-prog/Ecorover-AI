@@ -1,3 +1,4 @@
+import {saveDrop,withDrops,recentEvidence,validEventId} from './collections.js';
 import {handleAi} from './ai.js';
 export {AiBudget} from './ai.js';
 /**
@@ -382,7 +383,7 @@ function getDbBaseUrl(env) {
   return (env.FIREBASE_DATABASE_URL || DEFAULT_DB_URL).replace(/\/+$/, '');
 }
 
-async function rtdbRequest(env, method, dbPath, { query = '', body = undefined } = {}) {
+async function rtdbRequest(env, method, dbPath, { query = '', body = undefined, createOnly = false } = {}) {
   const token = await getFirebaseAccessToken(env);
   const cleanPath = dbPath.startsWith('/') ? dbPath : `/${dbPath}`;
   const qs = query ? `?${query}` : '';
@@ -391,12 +392,14 @@ async function rtdbRequest(env, method, dbPath, { query = '', body = undefined }
   const res = await fetch(url, {
     signal: AbortSignal.timeout(5000), method,
     headers: {
+      ...(createOnly ? {"if-match":"null_etag"} : {}),
       Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json'
     },
     body: body !== undefined ? JSON.stringify(body) : undefined
   });
 
+  if (createOnly && res.status === 412) return res.json();
   if (!res.ok) {
     const text = await res.text();
     throw new Error(`Firebase RTDB ${method} ${cleanPath} lỗi (${res.status}): ${text}`);
@@ -805,6 +808,7 @@ async function handleAdminOverview(request, env) {
 
 
 
+  const events=Object.values(await rtdbRequest(env,"GET","/drop_events") || {});
   return jsonResponse(request, 200, {
     ok: true,
     actor: {
@@ -816,9 +820,9 @@ async function handleAdminOverview(request, env) {
     },
     users: usersList,
     preassigned_roles: preassignedList,
-    summary: summaryRaw || createEmptySummary(),
-    sessions: sessionsList,
-    recent_logs: logsList,
+    summary: withDrops(summaryRaw || createEmptySummary(),events),
+    sessions: sessionsList.map(x=>withDrops(x,events,x.session_id)),
+    recent_logs: await recentEvidence(logsList,events,rtdbRequest.bind(null,env),25),
     audit_logs: auditList
   });
 }
@@ -1025,6 +1029,10 @@ async function handleAdminDeleteLog(request, env) {
     return jsonResponse(request, 400, { ok: false, error: 'log_id không hợp lệ' });
   }
 
+  if (logId.startsWith("log_event_") && validEventId(logId.slice(10))) {
+    await rtdbRequest(env,"PATCH","/drop_events/"+logId.slice(10),{body:{deleted:true}});
+    return jsonResponse(request,200,{ok:true});
+  }
   const logDoc = await rtdbRequest(env, 'GET', `/collection_logs/${logId}`);
   if (!logDoc) {
     return jsonResponse(request, 404, { ok: false, error: 'Không tìm thấy bản ghi log' });
@@ -1197,150 +1205,8 @@ async function handleCreateLog(request, env) {
     return jsonResponse(request, 400, { ok: false, error: 'Invalid JSON body' });
   }
 
-  // Kiểm tra kích thước image_base64 (< 150KB)
-  let imageBase64 = '';
-  if (body.image_base64 !== undefined && body.image_base64 !== null && body.image_base64 !== '') {
-    if (typeof body.image_base64 !== 'string') {
-      return jsonResponse(request, 400, { ok: false, error: 'image_base64 must be a string' });
-    }
-    const trimmedImg = body.image_base64.trim();
-    const byteLength = new TextEncoder().encode(trimmedImg).byteLength;
-    if (byteLength > MAX_IMAGE_BASE64_BYTES) {
-      return jsonResponse(request, 413, {
-        ok: false,
-        error: `image_base64 vượt quá giới hạn 150KB (${Math.round(byteLength / 1024)}KB > 150KB)`
-      });
-    }
-    imageBase64 = trimmedImg.startsWith('data:image/')
-      ? trimmedImg
-      : `data:image/jpeg;base64,${trimmedImg}`;
-  }
-
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  const wasteType = normalizeWasteType(body.waste_type || body.item_type || body.category);
-  const catalogEntry = WASTE_CATALOG[wasteType] || WASTE_CATALOG.plastic_bottle;
-
-  const quantity = Math.max(1, Math.min(20, Math.floor(Number(body.quantity || 1) || 1)));
-  const weightGrams = roundMetric((catalogEntry.weight_grams || 0) * quantity);
-  const plasticGrams = roundMetric((catalogEntry.plastic_grams || 0) * quantity);
-  const paperGrams = roundMetric((catalogEntry.paper_grams || 0) * quantity);
-  const co2Grams = roundMetric((catalogEntry.co2_grams || 0) * quantity);
-  const confidenceRaw = Number(body.confidence);
-  const confidence = Number.isFinite(confidenceRaw)
-    ? Math.max(0, Math.min(1, Number(confidenceRaw.toFixed(3))))
-    : 0.95;
-
-  const currentSummary = (await rtdbRequest(env, 'GET', '/live_summary')) || createEmptySummary(nowIso);
-
-  let sessionId = sanitizeText(body.session_id, 80, '') || currentSummary.active_session_id;
-  let sessionDoc = sessionId
-    ? await rtdbRequest(env, 'GET', `/mission_sessions/${sessionId}`)
-    : null;
-
-  let extraSessionCount = 0;
-  if (!sessionDoc) {
-    sessionId = sessionId || makeChronoId('ses', nowMs - 1);
-    extraSessionCount = 1;
-    sessionDoc = {
-      session_id: sessionId,
-      title: `Phiên STEM #${Number(currentSummary.total_sessions || 0) + 1}`,
-      operator:
-        auth.authType === 'firebase_google' && auth.user.display_name
-          ? `${auth.user.display_name} — EcoRover AI`
-          : 'EcoRover Team — THCS Lương Thế Vinh',
-      mode: sanitizeText(body.source, 30, 'demo'),
-      status: 'active',
-      total_items: 0,
-      total_plastic_grams: 0,
-      total_paper_grams: 0,
-      total_co2_grams: 0,
-      by_type: {
-        plastic_bottle: 0,
-        plastic_cup: 0,
-        aluminum_can: 0,
-        paper: 0,
-        other: 0
-      },
-      created_at: nowIso,
-      updated_at: nowIso
-    };
-  }
-
-  const updatedSession = {
-    ...sessionDoc,
-    total_items: Number(sessionDoc.total_items || 0) + quantity,
-    total_plastic_grams: roundMetric(Number(sessionDoc.total_plastic_grams || 0) + plasticGrams),
-    total_paper_grams: roundMetric(Number(sessionDoc.total_paper_grams || 0) + paperGrams),
-    total_co2_grams: roundMetric(Number(sessionDoc.total_co2_grams || 0) + co2Grams),
-    by_type: {
-      plastic_bottle: 0,
-      plastic_cup: 0,
-      aluminum_can: 0,
-      paper: 0,
-      other: 0,
-      ...(sessionDoc.by_type || {}),
-      [wasteType]: Number((sessionDoc.by_type || {})[wasteType] || 0) + quantity
-    },
-    updated_at: nowIso
-  };
-
-  const baseByType = {
-    ...createEmptySummary(nowIso).by_type,
-    ...(currentSummary.by_type || {})
-  };
-  baseByType[wasteType] = Number(baseByType[wasteType] || 0) + quantity;
-
-  const updatedSummary = {
-    ...createEmptySummary(nowIso),
-    ...currentSummary,
-    active_session_id: sessionId,
-    active_session_name: updatedSession.title,
-    total_items: Number(currentSummary.total_items || 0) + quantity,
-    total_plastic_grams: roundMetric(Number(currentSummary.total_plastic_grams || 0) + plasticGrams),
-    total_paper_grams: roundMetric(Number(currentSummary.total_paper_grams || 0) + paperGrams),
-    total_co2_grams: roundMetric(Number(currentSummary.total_co2_grams || 0) + co2Grams),
-    total_sessions: Number(currentSummary.total_sessions || 0) + extraSessionCount,
-    by_type: baseByType,
-    updated_at: nowIso
-  };
-
-  const logId = makeChronoId('log', nowMs);
-  const logDoc = {
-    log_id: logId,
-    session_id: sessionId,
-    session_title: updatedSession.title,
-    waste_type: wasteType,
-    waste_label_vi: catalogEntry.vi,
-    waste_label_en: catalogEntry.en,
-    quantity,
-    weight_grams: weightGrams,
-    plastic_grams: plasticGrams,
-    paper_grams: paperGrams,
-    co2_grams: co2Grams,
-    confidence,
-    source: sanitizeText(body.source, 40, 'cockpit_manual'),
-    operator_email: auth.authType === 'firebase_google' ? auth.user.email : '',
-    note: sanitizeText(body.note, 240, ''),
-    image_base64: imageBase64,
-    created_at: nowIso,
-    timestamp_ms: nowMs
-  };
-
-  await rtdbRequest(env, 'PATCH', '/', {
-    body: {
-      [`collection_logs/${logId}`]: logDoc,
-      [`mission_sessions/${sessionId}`]: updatedSession,
-      live_summary: updatedSummary
-    }
-  });
-
-  return jsonResponse(request, 201, {
-    ok: true,
-    log: logDoc,
-    session: updatedSession,
-    summary: updatedSummary
-  });
+  const {status,...result}=await saveDrop(body,auth.user.uid,WASTE_CATALOG,rtdbRequest.bind(null,env));
+  return jsonResponse(request,status,result);
 }
 
 async function handleGetLive(request, env) {
@@ -1352,14 +1218,15 @@ async function handleGetLive(request, env) {
     })
   ]);
 
-  const summary = {
+  const events=Object.values(await rtdbRequest(env,"GET","/drop_events") || {});
+  const summary = withDrops({
     ...createEmptySummary(nowIso),
     ...(summaryRaw || {}),
     by_type: {
       ...createEmptySummary(nowIso).by_type,
       ...((summaryRaw && summaryRaw.by_type) || {})
     }
-  };
+  },events);
 
   let activeSession = null;
   if (summary.active_session_id) {
@@ -1376,8 +1243,8 @@ async function handleGetLive(request, env) {
   return jsonResponse(request, 200, {
     ok: true,
     summary,
-    active_session: activeSession,
-    recent_logs: recentLogs,
+    active_session: activeSession ? withDrops(activeSession, events, activeSession.session_id) : null,
+    recent_logs: await recentEvidence(recentLogs, events, rtdbRequest.bind(null,env)),
     conversion: {
       plastic_grams_per_bottle: PLASTIC_GRAMS_PER_BOTTLE,
       co2_grams_per_bottle: CO2_GRAMS_PER_BOTTLE,
@@ -1402,7 +1269,7 @@ async function handleResetDemo(request, env) {
     body: {
       live_summary: resetSummary,
       mission_sessions: null,
-      collection_logs: null
+      drop_events: null, drop_images: null, collection_logs: null
     }
   });
 

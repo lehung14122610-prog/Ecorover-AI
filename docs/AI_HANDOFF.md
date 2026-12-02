@@ -11,3 +11,5 @@ Milestone 1 software validation: signed JWT and parallel quota integration test 
 M2 implemented in robot_client.py, robot_config.py, main.py, autonomous_fsm.py, cockpit UI and test_transport.py. 19 Python PASS, one model-dependent skip; simulator, invalid/empty ACK, Wi-Fi/HTTP/timeouts, late moves after STOP and stale frame covered. Hardware required. M1 SHA 2a03fbd.
 
 M2 SHA 2d5371c. M3: both firmware sketches and wiring/bench instructions implemented. Arduino CLI PASS for arduino:avr:nano (6826 B flash, 473 B static RAM) and esp32:esp32:esp32cam core 3.3.5 (1070323 B flash, 57812 B static RAM). Timing/voltage/mechanics HARDWARE REQUIRED. Toolchain staged outside the checkout.
+
+M3 SHA 707d16a. M4 implemented SQLite outbox, replay-safe Firebase event/evidence writes and legacy score projection, member token forwarding, model retrieval and Windows launchers. 21 Python PASS / 1 model skip, 2 Worker tests PASS and start_local.bat --smoke PASS. Trained weights and approved URL/SHA still required for a full start_ai run.

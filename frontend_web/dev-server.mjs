@@ -60,7 +60,7 @@ const server = http.createServer((req, res) => {
   });
 });
 
-server.listen(PORT, () => {
+server.listen(PORT, "127.0.0.1", () => {
   console.log(`[EcoRover Web] Đang chạy tại:`);
   console.log(`  -> Trang chủ:  http://localhost:${PORT}/`);
   console.log(`  -> Buồng lái:  http://localhost:${PORT}/cockpit`);
