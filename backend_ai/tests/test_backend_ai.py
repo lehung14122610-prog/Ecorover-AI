@@ -232,10 +232,18 @@ def test_real_yolo26_openvino_640_blank_bg_and_gpu_to_cpu_fallback():
     assert health["yolo_status"] == "READY"
     assert health["yolo_model_name"] == "best_openvino_model"
     assert health["yolo_error"] is None
-    assert health["yolo_fps"] > 0.0
+    assert health["yolo_fps"] > 1.0
+    assert health["warmup_ms"] > 0.0
     assert health["openvino_ready"] is True
     assert health["loaded_classes"] == {0: "bottle", 1: "can", 2: "paper"}
     assert openvino_cache_is_fresh(vis.model_path, vis.openvino_dir, 640) is True
+
+    # Kiểm tra đo FPS thực sau warmup CPU trực tiếp
+    cpu_vis = LocalVisionEngine(preferred_device="cpu")
+    cpu_health = cpu_vis.warmup()
+    assert cpu_health["yolo_status"] == "READY"
+    assert cpu_health["device_code"] == "cpu"
+    assert cpu_health["yolo_fps"] > 0.5
 
     # Kiểm tra ảnh nền trống -> 0 vật thể
     blank_bg = np.full((480, 640, 3), 235, dtype=np.uint8)
@@ -599,6 +607,30 @@ def test_fastapi_unconfigured_offline_mode_and_status_fields():
             assert snap["fsm"]["active_engine"] == "OFFLINE_YOLO"
             assert "local_vision" in snap
             assert isinstance(snap.get("ai_events"), list)
+
+
+def test_warmup_ignores_cold_compile_duration_for_fps():
+    """First GPU compile pass must not leave yolo_fps at 0.0 after warmup."""
+    vis = LocalVisionEngine(preferred_device="cpu")
+    calls = {"n": 0}
+
+    class FakeModel:
+        names = {0: "bottle", 1: "can", 2: "paper"}
+
+        def predict(self, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # Simulate cold compile latency on pass 1
+                time.sleep(0.05)
+            return []
+
+    vis._ensure_openvino_model = lambda: FakeModel()  # type: ignore[method-assign]
+    vis.loaded_classes = {0: "bottle", 1: "can", 2: "paper"}
+    health = vis.warmup()
+    assert calls["n"] == 3  # 1 compile pass + 2 steady-state FPS measurement passes
+    assert health["yolo_status"] == "READY"
+    assert health["yolo_fps"] > 10.0
+    assert health["warmup_ms"] >= 40.0
 
 
 def test_live_session_disabled():

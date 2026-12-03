@@ -17,6 +17,9 @@
     autoHuntRunning: false,
     showAmbientBoxes: false,
     er2CooldownUntil: 0,
+    er2NextSlotUntil: 0,
+    lastQuota: null,
+    lastFsm: null,
     lastBackendUartTs: 0,
     lastAiEventId: 0,
     videoSource: 'mock', // 'mock' | 'webcam' | 'esp32' | 'backend_ai'
@@ -229,26 +232,63 @@
     }
 
     if (quota) {
+      state.lastQuota = quota;
+      const callsUsed = quota.calls_used ?? '—';
+      const maxCalls = quota.max_calls ?? 200;
       if (els.aiQuotaBadge) {
-        els.aiQuotaBadge.textContent = `${quota.calls_used ?? "—"}/${quota.max_calls ?? 200}`;
+        els.aiQuotaBadge.textContent = `${callsUsed}/${maxCalls}`;
+        const rpmTxt =
+          quota.project_rpm_used != null && quota.project_rpm_limit != null
+            ? `RPM ${quota.project_rpm_used}/${quota.project_rpm_limit}`
+            : 'RPM —';
+        const rpdTxt =
+          quota.project_rpd_used != null && quota.project_rpd_limit != null
+            ? `RPD ${quota.project_rpd_used}/${quota.project_rpd_limit}`
+            : 'RPD —';
+        els.aiQuotaBadge.title = `Mission ${callsUsed}/${maxCalls} • ${rpmTxt} • ${rpdTxt}`;
       }
       if (typeof quota.er2_cooldown_until === 'number') {
         state.er2CooldownUntil = quota.er2_cooldown_until;
       }
-      renderEr2CooldownBadge(quota.calls_used ?? "—", quota.max_calls ?? 200);
+      const slotSec = Number(quota.next_slot_in_sec || 0);
+      state.er2NextSlotUntil = slotSec > 0 ? Date.now() / 1000 + slotSec : 0;
+      renderEr2CooldownBadge(quota, state.lastFsm);
     }
   }
 
-  function renderEr2CooldownBadge(callsUsed, maxCalls) {
+  function renderEr2CooldownBadge(quota = state.lastQuota, fsm = state.lastFsm) {
     if (!els.er2StreamPill) return;
+    const q = quota || {};
+    const callsUsed = q.calls_used ?? '—';
+    const maxCalls = q.max_calls ?? 200;
     const rem = Math.max(0, Math.ceil(state.er2CooldownUntil - Date.now() / 1000));
-    if (rem > 0) {
+    const slotRem = Math.max(0, Math.ceil(state.er2NextSlotUntil - Date.now() / 1000));
+    const hasProj = q.project_rpm_limit != null && q.project_rpd_limit != null;
+    const recoverTag = fsm?.hybrid_auto_recover_pending ? ' → HYBRID' : '';
+
+    if (q.status === 'LIMIT_REACHED') {
       els.er2StreamPill.className = 'stream-badge stream-er2 cooldown';
-      els.er2StreamPill.textContent = `🟠 ${i18n().t('er2StreamCooldown')}: ${rem}s`;
+      els.er2StreamPill.textContent = `🔴 ER-2 ${callsUsed}/${maxCalls}`;
+    } else if (q.status === 'RPD_LIMIT_REACHED') {
+      els.er2StreamPill.className = 'stream-badge stream-er2 cooldown';
+      const rpdPair = `${q.project_rpd_used ?? '—'}/${q.project_rpd_limit ?? 20}`;
+      els.er2StreamPill.textContent = `🟠 ${i18n().t('er2RpdFull')}: ${rpdPair}`;
+    } else if (rem > 0) {
+      els.er2StreamPill.className = 'stream-badge stream-er2 cooldown';
+      els.er2StreamPill.textContent = `🟠 ${i18n().t('er2StreamCooldown')}: ${rem}s${recoverTag}`;
+    } else if (slotRem > 0) {
+      els.er2StreamPill.className = 'stream-badge stream-er2 cooldown';
+      const rpmPair = hasProj ? ` (${q.project_rpm_used}/${q.project_rpm_limit} RPM)` : '';
+      els.er2StreamPill.textContent = `⏳ ${i18n().t('er2Pacing')}: ${slotRem}s${rpmPair}`;
     } else {
       els.er2StreamPill.className = 'stream-badge stream-er2';
-      const usedTxt = callsUsed !== undefined ? ` (${callsUsed}/${maxCalls || 200})` : '';
-      els.er2StreamPill.textContent = callsUsed === '—' ? 'ER-2 —' : `ER-2${usedTxt}`;
+      if (callsUsed === '—') {
+        els.er2StreamPill.textContent = 'ER-2 —';
+      } else if (hasProj) {
+        els.er2StreamPill.textContent = `ER-2 (${callsUsed}/${maxCalls} · ${q.project_rpm_used}/${q.project_rpm_limit} RPM · ${q.project_rpd_used}/${q.project_rpd_limit} RPD)`;
+      } else {
+        els.er2StreamPill.textContent = `ER-2 (${callsUsed}/${maxCalls})`;
+      }
     }
   }
 
@@ -264,13 +304,26 @@
       const ovFps = localVision ? `${Math.round(Number(localVision.yolo_fps || 0))} FPS` : '-- FPS';
       const ovDev = localVision && localVision.device_code && localVision.device_code !== 'cpu' ? 'iGPU' : 'CPU';
       let er2Status = fsm?.active_engine || '—';
-      if (quota && Number(quota.er2_429_cooldown_sec || 0) > 0) {
-        er2Status = `ER-2 429 (${Math.ceil(quota.er2_429_cooldown_sec)}s)`;
+      const cdSec = Number(quota?.cooldown_remaining_sec || quota?.er2_429_cooldown_sec || 0);
+      const slotSec = Number(quota?.next_slot_in_sec || 0);
+      if (quota && quota.status === 'LIMIT_REACHED') {
+        er2Status = `ER-2 ${quota.calls_used}/${quota.max_calls}`;
+      } else if (quota && quota.status === 'RPD_LIMIT_REACHED') {
+        er2Status = `ER-2 RPD ${quota.project_rpd_used}/${quota.project_rpd_limit}`;
+      } else if (cdSec > 0) {
+        er2Status = fsm?.hybrid_auto_recover_pending
+          ? `OFFLINE → HYBRID (${Math.ceil(cdSec)}s)`
+          : `ER-2 Cooldown (${Math.ceil(cdSec)}s)`;
+      } else if (slotSec > 0) {
+        er2Status = `ER-2 chờ slot (${Math.ceil(slotSec)}s)`;
       } else if (fsm && fsm.hybrid_er2_in_flight) {
         er2Status = 'ER-2 ĐANG GỌI...';
       } else if (fsm && fsm.active_engine === 'HYBRID') {
         const nextSec = Math.ceil(Number(fsm.hybrid_er2_next_in_sec || 0));
-        er2Status = nextSec > 0 ? `ER-2 sau ${nextSec}s` : `ER-2 chu kỳ ${Math.round(fsm.hybrid_er2_interval_sec || 10)}s`;
+        const baseSec = Math.round(Number(fsm.hybrid_er2_interval_sec || 10));
+        const effSec = Number(fsm.hybrid_er2_effective_interval_sec || baseSec);
+        const cycleLabel = effSec > baseSec ? `${baseSec}s/${effSec}s` : `${baseSec}s`;
+        er2Status = nextSec > 0 ? `ER-2 ${cycleLabel} (sau ${nextSec}s)` : `ER-2 chu kỳ ${cycleLabel}`;
       }
       els.aiTermStatusBadge.textContent = `OV-${ovDev} ${ovFps} • ${er2Status}`;
       els.aiTermStatusBadge.classList.toggle('scanning', Boolean(fsm && fsm.hybrid_er2_in_flight));
@@ -319,6 +372,7 @@
   }
 
   function updateFsmUi(fsm, quota, robot, localVision, aiEvents) {
+    if (fsm) state.lastFsm = fsm;
     updateDualStreamBadges(localVision, quota);
     renderAiVisionTerminal(aiEvents, fsm, localVision, quota);
 
@@ -404,10 +458,10 @@
   }
 
   function renderTelemetry(data) {
-    const set = (id,text) => { document.getElementById(id).textContent=text; };
+    const set = (id,text) => { const el = document.getElementById(id); if (el) el.textContent=text; };
     const r=data?.robot, f=data?.fsm;
     if (!r || !f) {
-      for (const id of ['roverLink','frameSource','commandState','lineState','sonarState','sortingState','observedMarker','cloudModel','syncQueue']) set(id,'—');
+      for (const id of ['roverLink','frameSource','commandState','lineState','sonarState','sortingState','observedMarker','cloudModel','quotaState','syncQueue']) set(id,'—');
       return;
     }
     const active=r.pending && !['Q','T','H'].includes(r.pending.cmd) ? r.pending : null;
@@ -421,6 +475,23 @@
     set('sortingState',(f.carried_type || '—')+' / '+(f.target_zone_id ?? '—'));
     set('observedMarker',[(f.detected_ids || []).join(', ') || '—', f.last_drop ? f.last_drop.reply+' #'+f.last_drop.marker_id : '—'].join(' / '));
     set('cloudModel',[f.active_engine,data.ai_quota?.provider,data.ai_quota?.model,data.local_vision?.device].filter(Boolean).join(' · '));
+    const q = data.ai_quota;
+    if (!q || q.calls_used == null) {
+      set('quotaState', '—');
+    } else {
+      const parts = [
+        `${q.calls_used}/${q.max_calls ?? 200}`,
+        q.project_rpm_limit != null ? `RPM ${q.project_rpm_used ?? 0}/${q.project_rpm_limit}` : null,
+        q.project_rpd_limit != null ? `RPD ${q.project_rpd_used ?? 0}/${q.project_rpd_limit}` : null,
+        f.hybrid_er2_effective_interval_sec ? `${f.hybrid_er2_effective_interval_sec}s` : null,
+        Number(q.cooldown_remaining_sec || 0) > 0
+          ? `Retry ${Math.ceil(q.cooldown_remaining_sec)}s${f.hybrid_auto_recover_pending ? ' → HYBRID' : ''}`
+          : Number(q.next_slot_in_sec || 0) > 0
+            ? `Slot ${Math.ceil(q.next_slot_in_sec)}s`
+            : q.status,
+      ].filter(Boolean);
+      set('quotaState', parts.join(' · '));
+    }
     set('syncQueue',String(data.sync_queue ?? '—'));
   }
 
@@ -1145,8 +1216,9 @@
     resolveApiEndpoint();
     connectBackendAiWebSocket();
     setInterval(() => {
-      if (state.er2CooldownUntil > Date.now() / 1000) {
-        renderEr2CooldownBadge();
+      const nowSec = Date.now() / 1000;
+      if (state.er2CooldownUntil > nowSec || state.er2NextSlotUntil > nowSec) {
+        renderEr2CooldownBadge(state.lastQuota, state.lastFsm);
       }
     }, 1000);
   });

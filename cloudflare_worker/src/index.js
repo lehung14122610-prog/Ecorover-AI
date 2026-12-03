@@ -142,6 +142,7 @@ function buildCorsHeaders(request) {
   const headers = {
     'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Expose-Headers': 'Retry-After',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin'
   };
@@ -151,13 +152,14 @@ function buildCorsHeaders(request) {
   return headers;
 }
 
-function jsonResponse(request, status, payload) {
+function jsonResponse(request, status, payload, extraHeaders = {}) {
   return new Response(JSON.stringify(payload), {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
-      ...buildCorsHeaders(request)
+      ...buildCorsHeaders(request),
+      ...extraHeaders
     }
   });
 }

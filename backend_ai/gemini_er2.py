@@ -3,6 +3,8 @@
 from __future__ import annotations
 import asyncio
 import base64
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 import re
 import time
@@ -14,6 +16,22 @@ from worker_client import WorkerClient
 
 LIVE_MODEL = "gemini-robotics-er-2-streaming-preview"
 VALID_ACTIONS = {"SCAN", "L", "R", "F", "S", "G", "D"}
+
+
+def parse_retry_after_seconds(header_value: str | None) -> float:
+    """Parse HTTP Retry-After header (delta-seconds or HTTP-date) into non-negative seconds."""
+    raw = (header_value or "").strip()
+    if not raw:
+        return 0.0
+    if raw.isdigit():
+        return max(0.0, float(int(raw)))
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, (dt - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
 
 
 def compute_box_metrics(box_2d: list[int] | tuple[int, ...]) -> dict[str, Any]:
@@ -147,19 +165,72 @@ class GeminiER2Engine:
         self.calls_used = 0
         self.max_calls = 200
         self.known = False
+        self.project_rpm_used: int | None = None
+        self.project_rpm_limit: int | None = None
+        self.project_rpd_used: int | None = None
+        self.project_rpd_limit: int | None = None
+        self.day_pt: str | None = None
+        self.limit_reason: str | None = None
+        self.last_retry_after_sec: float = 0.0
         self._until = 0.0
+        self._next_slot_until = 0.0
+        self._rpd_reset_until = 0.0
         self.last_failure = None
         self._lock = asyncio.Lock()
 
     def is_configured(self):
         return self.worker.configured()
 
+    def is_mission_exhausted(self) -> bool:
+        return bool(self.known and self.calls_used >= self.max_calls)
+
+    def is_rpd_exhausted(self) -> bool:
+        if self.project_rpd_limit is None or self.project_rpd_used is None:
+            return False
+        if self.project_rpd_used < self.project_rpd_limit:
+            return False
+        if self._rpd_reset_until > 0.0 and time.monotonic() >= self._rpd_reset_until:
+            return False
+        return True
+
     def get_er2_cooldown_remaining(self):
         return max(0.0, self._until - time.monotonic())
 
+    def get_next_slot_remaining(self) -> float:
+        return max(0.0, self._next_slot_until - time.monotonic())
+
+    def get_quota_wait_remaining(self) -> float:
+        now = time.monotonic()
+        waits = [max(0.0, self._until - now), max(0.0, self._next_slot_until - now)]
+        if self.is_rpd_exhausted() and self._rpd_reset_until > now:
+            waits.append(self._rpd_reset_until - now)
+        return max(waits)
+
+    def get_recommended_dispatch_interval(self, base_interval_sec: float = 10.0) -> float:
+        """Keep the 10s check cycle while pacing requests smoothly within actual project RPM."""
+        base = max(0.05, float(base_interval_sec))
+        if self.project_rpm_limit is not None and self.project_rpm_limit >= 1:
+            # Spread requests evenly across 60s with a small 0.5s buffer for network jitter
+            # (e.g., 5 RPM -> 12.5s; 4 RPM -> 15.5s; 3 RPM -> 20.5s).
+            rpm_spacing = round(60.0 / float(self.project_rpm_limit) + 0.5, 1)
+            return max(base, rpm_spacing)
+        return base
+
+    def can_recover_hybrid(self) -> bool:
+        if not self.is_configured():
+            return False
+        if self.is_mission_exhausted() or self.is_rpd_exhausted():
+            return False
+        if self.get_er2_cooldown_remaining() > 0.0:
+            return False
+        return True
+
     def trigger_429_cooldown(self, seconds=30.0, reason=""):
+        wait = max(1.0, float(seconds))
         self.last_failure = "RATE_LIMIT"
-        self._until = max(self._until, time.monotonic() + seconds)
+        self.limit_reason = "upstream_429"
+        self.last_retry_after_sec = wait
+        self._until = max(self._until, time.monotonic() + wait)
         return self.get_er2_cooldown_remaining()
 
     def check_live_availability(self):
@@ -169,37 +240,132 @@ class GeminiER2Engine:
             "model": LIVE_MODEL,
         }
 
-    def _observe(self, data):
-        if type(data.get("calls_used")) is int and data.get("max_calls") == 200:
+    def _observe(self, data, retry_after_header: str | None = None):
+        if not isinstance(data, dict):
+            return
+        now_mono = time.monotonic()
+        if (
+            type(data.get("calls_used")) is int
+            and type(data.get("max_calls")) is int
+            and data["max_calls"] > 0
+        ):
             self.calls_used = data["calls_used"]
+            self.max_calls = data["max_calls"]
             self.known = True
+
+        if type(data.get("project_rpm_limit")) is int and data["project_rpm_limit"] > 0:
+            self.project_rpm_limit = data["project_rpm_limit"]
+        if type(data.get("project_rpm_used")) is int and data["project_rpm_used"] >= 0:
+            self.project_rpm_used = data["project_rpm_used"]
+        if type(data.get("project_rpd_limit")) is int and data["project_rpd_limit"] > 0:
+            self.project_rpd_limit = data["project_rpd_limit"]
+        if type(data.get("project_rpd_used")) is int and data["project_rpd_used"] >= 0:
+            self.project_rpd_used = data["project_rpd_used"]
+        if isinstance(data.get("day_pt"), str) and data["day_pt"]:
+            self.day_pt = data["day_pt"]
+
+        header_wait = parse_retry_after_seconds(retry_after_header)
+        body_retry = max(0.0, float(data.get("retry_after_sec") or 0.0))
+        body_cd = max(0.0, float(data.get("cooldown_remaining_sec") or 0.0))
+        body_slot = max(0.0, float(data.get("next_slot_in_sec") or 0.0))
+
+        if body_slot > 0.0:
+            self._next_slot_until = max(self._next_slot_until, now_mono + body_slot)
+        elif data.get("ok") is True and "next_slot_in_sec" in data:
+            self._next_slot_until = 0.0
+
+        if body_cd > 0.0:
+            self._until = max(self._until, now_mono + body_cd)
+        elif data.get("ok") is True and "cooldown_remaining_sec" in data:
+            self._until = 0.0
+
+        if (
+            self.project_rpd_limit is not None
+            and self.project_rpd_used is not None
+            and self.project_rpd_used >= self.project_rpd_limit
+        ):
+            rpd_wait = max(header_wait, body_retry, body_slot, 60.0)
+            self._rpd_reset_until = max(self._rpd_reset_until, now_mono + rpd_wait)
+            self.limit_reason = "project_rpd"
+        elif (
+            self.project_rpd_limit is not None
+            and self.project_rpd_used is not None
+            and self.project_rpd_used < self.project_rpd_limit
+        ):
+            self._rpd_reset_until = 0.0
+            if self.limit_reason == "project_rpd":
+                self.limit_reason = None
+
+        reason = data.get("limit_reason")
+        if isinstance(reason, str) and reason:
+            self.limit_reason = reason
+            if reason in ("project_cooldown", "upstream_429") and max(header_wait, body_retry, body_cd) > 0:
+                self._until = max(self._until, now_mono + max(header_wait, body_retry, body_cd))
+            elif reason == "project_rpm" and max(header_wait, body_retry, body_slot) > 0:
+                self._next_slot_until = max(self._next_slot_until, now_mono + max(header_wait, body_retry, body_slot))
+        elif data.get("ok") is True:
+            self.last_failure = None
+            if not self.is_mission_exhausted() and not self.is_rpd_exhausted():
+                self.limit_reason = None
 
     def get_quota_state(self):
         delay = self.get_er2_cooldown_remaining()
+        slot_wait = self.get_next_slot_remaining()
+        rpd_exhausted = self.is_rpd_exhausted()
+        mission_exhausted = self.is_mission_exhausted()
+        rpm_remaining = (
+            max(0, self.project_rpm_limit - self.project_rpm_used)
+            if (self.project_rpm_limit is not None and self.project_rpm_used is not None)
+            else None
+        )
+        rpd_remaining = (
+            max(0, self.project_rpd_limit - self.project_rpd_used)
+            if (self.project_rpd_limit is not None and self.project_rpd_used is not None)
+            else None
+        )
+        if mission_exhausted:
+            status = "LIMIT_REACHED"
+        elif rpd_exhausted:
+            status = "RPD_LIMIT_REACHED"
+        elif delay > 0:
+            status = "COOLDOWN"
+        elif slot_wait > 0:
+            status = "PACING"
+        elif self.known:
+            status = "READY"
+        else:
+            status = "OFFLINE_YOLO"
         return {
             "provider": "Cloudflare Worker",
             "model": "gemini-robotics-er-2-preview",
             "calls_used": self.calls_used if self.known else None,
             "max_calls": self.max_calls,
             "remaining_calls": self.max_calls - self.calls_used if self.known else None,
+            "project_rpm_used": self.project_rpm_used if self.known else None,
+            "project_rpm_limit": self.project_rpm_limit if self.known else None,
+            "project_rpm_remaining": rpm_remaining if self.known else None,
+            "project_rpd_used": self.project_rpd_used if self.known else None,
+            "project_rpd_limit": self.project_rpd_limit if self.known else None,
+            "project_rpd_remaining": rpd_remaining if self.known else None,
+            "day_pt": self.day_pt if self.known else None,
             "er2_cooldown_until": time.time() + delay if delay else 0,
-            "cooldown_remaining_sec": delay,
+            "cooldown_remaining_sec": round(delay, 1),
+            "er2_429_cooldown_sec": round(delay, 1) if self.last_failure == "RATE_LIMIT" else 0.0,
+            "next_slot_in_sec": round(slot_wait, 1),
+            "retry_after_sec": round(self.last_retry_after_sec, 1) if delay else 0.0,
+            "limit_reason": self.limit_reason,
             "in_429_cooldown": bool(delay) and self.last_failure == "RATE_LIMIT",
+            "can_recover_hybrid": self.can_recover_hybrid(),
+            "recommended_interval_sec": self.get_recommended_dispatch_interval(10.0),
             "live_supported": False,
-            "status": (
-                "LIMIT_REACHED"
-                if self.known and self.calls_used >= self.max_calls
-                else "READY"
-                if self.known and not delay
-                else "OFFLINE_YOLO"
-            ),
+            "status": status,
         }
 
     async def sync_quota_from_worker(self):
         try:
             res = await self.worker.call("GET", "/api/ai/quota")
             res.raise_for_status()
-            self._observe(res.json())
+            self._observe(res.json(), retry_after_header=res.headers.get("Retry-After"))
         except (httpx.HTTPError, ValueError):
             self.known = False
         return self.get_quota_state()
@@ -213,17 +379,29 @@ class GeminiER2Engine:
             "source_stream": "ER2",
             "reason": "OFFLINE_YOLO",
         }
-        if self.known and self.calls_used >= self.max_calls:
-            return {**offline, "quota_exhausted": True}
+        if self.is_mission_exhausted():
+            return {**offline, "quota_exhausted": True, "limit_reason": "mission_limit"}
+        if self.is_rpd_exhausted():
+            return {
+                **offline,
+                "quota_exhausted": True,
+                "limit_reason": "project_rpd",
+                "cooldown_remaining_sec": round(self.get_quota_wait_remaining(), 1),
+            }
+        cd_rem = self.get_er2_cooldown_remaining()
+        slot_rem = self.get_next_slot_remaining()
         if (
             self._lock.locked()
             or not self.is_configured()
-            or self.get_er2_cooldown_remaining()
+            or cd_rem > 0
+            or slot_rem > 0
         ):
             return {
                 **offline,
                 "throttled": True,
-                "in_cooldown": bool(self.get_er2_cooldown_remaining()),
+                "in_cooldown": bool(cd_rem > 0),
+                "cooldown_remaining_sec": round(cd_rem, 1),
+                "next_slot_in_sec": round(slot_rem, 1),
             }
         async with self._lock:
             try:
@@ -241,8 +419,13 @@ class GeminiER2Engine:
                         "image_base64": base64.b64encode(jpeg).decode("ascii"),
                     },
                 )
-                data = res.json()
-                self._observe(data)
+                retry_hdr = res.headers.get("Retry-After")
+                try:
+                    data = res.json()
+                except ValueError:
+                    data = {}
+                if isinstance(data, dict):
+                    self._observe(data, retry_after_header=retry_hdr)
                 res.raise_for_status()
                 self.last_failure = None
                 return {
@@ -262,14 +445,56 @@ class GeminiER2Engine:
                     isinstance(exc, httpx.HTTPStatusError)
                     and exc.response.status_code == 429
                 )
-                self.last_failure = "RATE_LIMIT" if limited else "WORKER_UNAVAILABLE"
-                self._until = time.monotonic() + 30.0
+                retry_wait = 0.0
+                if isinstance(exc, httpx.HTTPStatusError):
+                    retry_wait = parse_retry_after_seconds(
+                        exc.response.headers.get("Retry-After")
+                    )
+                    try:
+                        err_body = exc.response.json()
+                        if isinstance(err_body, dict):
+                            retry_wait = max(
+                                retry_wait,
+                                float(err_body.get("retry_after_sec") or 0.0),
+                                float(err_body.get("cooldown_remaining_sec") or 0.0),
+                            )
+                    except ValueError:
+                        pass
+
+                now_mono = time.monotonic()
+                if self.is_mission_exhausted():
+                    self.last_failure = "MISSION_LIMIT"
+                    self.limit_reason = "mission_limit"
+                    wait_sec = retry_wait if retry_wait > 0 else 30.0
+                    self.last_retry_after_sec = wait_sec
+                    self._until = max(self._until, now_mono + wait_sec)
+                elif self.is_rpd_exhausted():
+                    self.last_failure = "PROJECT_RPD_LIMIT"
+                    self.limit_reason = "project_rpd"
+                    rpd_left = max(0.0, self._rpd_reset_until - now_mono)
+                    wait_sec = max(retry_wait, rpd_left, 60.0)
+                    self.last_retry_after_sec = wait_sec
+                    self._until = max(self._until, now_mono + wait_sec)
+                elif limited:
+                    self.last_failure = "RATE_LIMIT"
+                    wait_sec = retry_wait if retry_wait > 0 else 30.0
+                    self.last_retry_after_sec = wait_sec
+                    self._until = max(self._until, now_mono + wait_sec)
+                else:
+                    self.last_failure = "WORKER_UNAVAILABLE"
+                    wait_sec = retry_wait if retry_wait > 0 else 30.0
+                    self.last_retry_after_sec = wait_sec
+                    self._until = max(self._until, now_mono + wait_sec)
+
                 return {
                     **offline,
                     "reason": self.last_failure,
+                    "limit_reason": self.limit_reason,
                     "rate_limited": limited,
+                    "quota_exhausted": self.is_mission_exhausted() or self.is_rpd_exhausted(),
                     "in_cooldown": True,
-                    "cooldown_remaining_sec": self.get_er2_cooldown_remaining(),
+                    "retry_after_sec": round(self.last_retry_after_sec, 1),
+                    "cooldown_remaining_sec": round(self.get_er2_cooldown_remaining(), 1),
                 }
 
     @staticmethod

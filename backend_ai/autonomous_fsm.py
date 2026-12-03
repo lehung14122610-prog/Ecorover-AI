@@ -9,7 +9,8 @@ Chế độ HYBRID (Song song OpenVINO YOLO26s liên tục + Gemini ER-2 định
   - Tự động tạm bỏ qua lượt gọi định kỳ khi xe đang ở bước kẹp/thả rác (hoặc đang mang rác về trạm ArUco).
   - Khi ER-2 phát hiện mục tiêu mà OpenVINO chưa bắt được -> dùng tọa độ ER-2 dẫn xe tiến lại gần
     cho đến khi OpenVINO nhìn thấy và tiếp quản hoàn toàn.
-  - Chống Rate Limit 429: khi ER-2 báo 429, đặt `er2_cooldown_until = now + 25s` và chạy 100% bằng OpenVINO.
+  - Chống Rate Limit 429: khi ER-2 báo 429 hoặc hết hạn mức project, tôn trọng `Retry-After` / quota thực tế từ Worker,
+    tạm chuyển `OFFLINE_YOLO` chạy 100% bằng OpenVINO và tự phục hồi `HYBRID` khi hết hồi chiêu & quota cho phép.
 """
 from __future__ import annotations
 
@@ -89,9 +90,15 @@ class AutonomousFSM:
         self.local_vision = local_vision
         self.cloud_sync = cloud_sync
         req_eng = (default_engine or "HYBRID").strip().upper()
-        self.active_engine = req_eng if req_eng in VALID_ENGINES else "HYBRID"
-        if not self.gemini.is_configured() or self.active_engine == "ER2_LIVE":
+        self.desired_engine = req_eng if req_eng in VALID_ENGINES else "HYBRID"
+        if self.desired_engine == "ER2_LIVE":
+            self.desired_engine = "OFFLINE_YOLO"
+        self.active_engine = self.desired_engine
+        self.hybrid_fallback_reason: str | None = None
+        if not self.gemini.is_configured():
             self.active_engine = "OFFLINE_YOLO"
+            if self.desired_engine == "HYBRID":
+                self.hybrid_fallback_reason = "UNCONFIGURED"
         self.hybrid_er2_interval_sec: float = max(
             0.05,
             float(
@@ -161,15 +168,38 @@ class AutonomousFSM:
         if req == "ER2_LIVE":
             live_check = self.gemini.check_live_availability()
             if not live_check["ok"]:
+                self.desired_engine = "OFFLINE_YOLO"
                 self.active_engine = "OFFLINE_YOLO"
+                self.hybrid_fallback_reason = None
                 self.last_action_note = live_check["notice"]
                 return {**live_check, "active_engine": self.active_engine}
-        self.active_engine = req if self.gemini.is_configured() else "OFFLINE_YOLO"
-        self.last_action_note = f"Đã chuyển sang chế độ {self.active_engine}"
+        self.desired_engine = req
+        if req == "OFFLINE_YOLO":
+            self.active_engine = "OFFLINE_YOLO"
+            self.hybrid_fallback_reason = None
+            notice = "Đã chuyển sang OFFLINE_YOLO"
+        elif self.gemini.can_recover_hybrid():
+            self.active_engine = req
+            self.hybrid_fallback_reason = None
+            notice = f"Đã chuyển sang {self.active_engine}"
+        else:
+            self.active_engine = "OFFLINE_YOLO"
+            self.hybrid_fallback_reason = (
+                self.gemini.limit_reason
+                or self.gemini.last_failure
+                or ("UNCONFIGURED" if not self.gemini.is_configured() else "COOLDOWN")
+            )
+            cd = self.gemini.get_er2_cooldown_remaining()
+            if cd > 0 and not self.gemini.is_mission_exhausted() and not self.gemini.is_rpd_exhausted():
+                notice = f"Đang hồi chiêu {cd:.0f}s — tạm chạy OFFLINE_YOLO và sẽ tự phục hồi {req}"
+            else:
+                notice = f"Tạm chạy OFFLINE_YOLO ({self.hybrid_fallback_reason})"
+        self.last_action_note = notice
         return {
             "ok": True,
             "active_engine": self.active_engine,
-            "notice": f"Đã chuyển sang {self.active_engine}",
+            "desired_engine": self.desired_engine,
+            "notice": notice,
         }
 
     def set_prompt(self, prompt: str) -> str:
@@ -305,11 +335,33 @@ class AutonomousFSM:
     def is_er2_periodic_in_flight(self) -> bool:
         return self._er2_verify_task is not None and not self._er2_verify_task.done()
 
+    def get_effective_er2_interval_sec(self) -> float:
+        return self.gemini.get_recommended_dispatch_interval(self.hybrid_er2_interval_sec)
+
     def get_hybrid_er2_next_in_sec(self) -> float:
+        wait_quota = self.gemini.get_quota_wait_remaining()
         if self.last_hybrid_er2_trigger_ts <= 0.0:
-            return 0.0
+            return max(0.0, round(wait_quota, 1))
         elapsed = time.monotonic() - self.last_hybrid_er2_trigger_ts
-        return max(0.0, round(self.hybrid_er2_interval_sec - elapsed, 1))
+        wait_cycle = max(0.0, self.get_effective_er2_interval_sec() - elapsed)
+        return max(0.0, round(max(wait_cycle, wait_quota), 1))
+
+    def maybe_recover_hybrid(self) -> bool:
+        """Tự phục hồi HYBRID khi người dùng muốn HYBRID, hết hồi chiêu Retry-After và quota cho phép."""
+        if self.desired_engine != "HYBRID" or self.active_engine == "HYBRID":
+            return False
+        if not self.gemini.can_recover_hybrid():
+            return False
+        prev_reason = self.hybrid_fallback_reason
+        self.active_engine = "HYBRID"
+        self.hybrid_fallback_reason = None
+        self.last_action_note = "Hết hồi chiêu & quota cho phép -> Tự phục hồi HYBRID"
+        self.record_ai_event(
+            "HYBRID",
+            f"✓ Hết hồi chiêu ({prev_reason or 'quota'}) & quota cho phép -> Tự phục hồi HYBRID",
+            "ok",
+        )
+        return True
 
     def should_skip_periodic_er2(self, active_det: dict[str, Any] | None = None) -> bool:
         """
@@ -348,12 +400,12 @@ class AutonomousFSM:
         - KHÔNG bao giờ khóa vòng lặp video / OpenVINO YOLO26s.
         - Xác nhận lại loại rác & lưu `reason` tiếng Việt để đẩy lên `/live`.
         - Nếu OpenVINO chưa thấy (giấy vo tròn hoặc chai ở xa), bật cờ `er2_guidance_active` để dẫn xe lại gần.
-        - Nếu gặp lỗi 429 -> hồi chiêu 25s, OpenVINO tiếp tục chạy 100% không gián đoạn.
+        - Nếu gặp lỗi 429 -> tôn trọng Retry-After, tạm chuyển OFFLINE_YOLO và tự phục hồi HYBRID khi quota cho phép.
         """
         try:
             if self.should_skip_periodic_er2() or not self.gemini.is_configured():
                 return
-            if self.gemini.get_er2_cooldown_remaining() > 0:
+            if self.gemini.get_quota_wait_remaining() > 0 or self.gemini.is_mission_exhausted() or self.gemini.is_rpd_exhausted():
                 return
 
             self.record_ai_event(
@@ -477,14 +529,37 @@ class AutonomousFSM:
                             self.phase = FSMPhase.PAN_SCAN_TRASH
                         self.last_action_note = f"[ER-2 Loại trừ đồ vật không phải rác]: {er2_det.get('reason', '')}"
                         self.record_ai_event("HYBRID", self.last_action_note, "warn")
+                if self.gemini.is_mission_exhausted() or self.gemini.is_rpd_exhausted():
+                    self.active_engine = "OFFLINE_YOLO"
+                    self.hybrid_fallback_reason = (
+                        "MISSION_LIMIT" if self.gemini.is_mission_exhausted() else "PROJECT_RPD_LIMIT"
+                    )
+                    self.record_ai_event(
+                        "HYBRID",
+                        f"⚠ Đạt hạn mức ({self.hybrid_fallback_reason}) -> Tạm chuyển OFFLINE_YOLO",
+                        "warn",
+                    )
             else:
                 self.active_engine = "OFFLINE_YOLO"
-                if er2_det.get("rate_limited"):
-                    cd = er2_det.get("cooldown_remaining_sec", 25)
-                    self.last_action_note = f"ER-2 dính 429 -> Hồi chiêu {cd:.0f}s, chạy 100% bằng OpenVINO!"
-                    self.record_ai_event("ER2", f"⚠ 429 Quota -> Hồi chiêu {cd:.0f}s, tiếp tục 100% OpenVINO", "err")
+                self.hybrid_fallback_reason = (
+                    er2_det.get("limit_reason")
+                    or er2_det.get("reason")
+                    or self.gemini.last_failure
+                    or "WORKER_UNAVAILABLE"
+                )
+                cd = float(er2_det.get("cooldown_remaining_sec") or self.gemini.get_er2_cooldown_remaining() or 0.0)
+                if self.gemini.is_mission_exhausted():
+                    self.last_action_note = "Đạt trần 200 lượt/mission -> Chạy 100% OpenVINO"
+                    self.record_ai_event("ER2", "⚠ Đạt trần 200 lượt/mission -> Chạy 100% OpenVINO", "err")
+                elif self.gemini.is_rpd_exhausted():
+                    self.last_action_note = f"Hết hạn mức ngày (RPD) project -> Chạy 100% OpenVINO (chờ {cd:.0f}s)"
+                    self.record_ai_event("ER2", f"⚠ Đạt giới hạn RPD project -> Chạy 100% OpenVINO (Retry-After {cd:.0f}s)", "err")
+                elif er2_det.get("rate_limited"):
+                    self.last_action_note = f"ER-2 dính 429 (Retry-After {cd:.0f}s) -> Tạm chạy OpenVINO, tự phục hồi HYBRID"
+                    self.record_ai_event("ER2", f"⚠ 429 Quota (Retry-After {cd:.0f}s) -> Tạm OFFLINE_YOLO, tự phục hồi HYBRID", "err")
                 else:
-                    self.record_ai_event("ER2", f"✗ Lỗi gọi ER-2: {er2_det.get('reason', 'Unknown')}", "err")
+                    self.last_action_note = f"ER-2 tạm gián đoạn ({self.hybrid_fallback_reason}) -> Tạm chạy OpenVINO ({cd:.0f}s)"
+                    self.record_ai_event("ER2", f"✗ Lỗi gọi ER-2: {er2_det.get('reason', 'Unknown')} (hồi chiêu {cd:.0f}s)", "err")
             await self._notify_state_change()
         except asyncio.CancelledError:
             pass
@@ -496,7 +571,8 @@ class AutonomousFSM:
         frame_bgr: np.ndarray,
         active_det: dict[str, Any] | None = None,
     ) -> bool:
-        """Kích hoạt 1 lượt ER-2 bất đồng bộ ở nền mỗi HYBRID_ER2_INTERVAL_SEC (10s), bỏ qua khi kẹp/thả hoặc 429."""
+        """Kích hoạt 1 lượt ER-2 bất đồng bộ theo chu kỳ kiểm tra 10s và quota thực tế project; tự phục hồi HYBRID khi đủ điều kiện."""
+        self.maybe_recover_hybrid()
         if self.active_engine != "HYBRID":
             return False
         if self.should_skip_periodic_er2(active_det=active_det):
@@ -513,18 +589,22 @@ class AutonomousFSM:
                     "info",
                 )
             return False
-        if not self.gemini.is_configured() or self.gemini.get_er2_cooldown_remaining() > 0:
-            return False
-        if self.gemini.calls_used >= self.gemini.max_calls:
+        if self.gemini.is_mission_exhausted() or self.gemini.is_rpd_exhausted():
             self.active_engine = "OFFLINE_YOLO"
+            self.hybrid_fallback_reason = (
+                "MISSION_LIMIT" if self.gemini.is_mission_exhausted() else "PROJECT_RPD_LIMIT"
+            )
+            return False
+        if not self.gemini.is_configured() or self.gemini.get_quota_wait_remaining() > 0:
             return False
         if self.is_er2_periodic_in_flight():
             return False
 
         now_mono = time.monotonic()
+        eff_interval = self.get_effective_er2_interval_sec()
         if (
             self.last_hybrid_er2_trigger_ts > 0.0
-            and (now_mono - self.last_hybrid_er2_trigger_ts) < self.hybrid_er2_interval_sec
+            and (now_mono - self.last_hybrid_er2_trigger_ts) < eff_interval
         ):
             return False
 
@@ -535,11 +615,11 @@ class AutonomousFSM:
     async def detect_trash_phase1(self, frame_bgr: np.ndarray) -> dict[str, Any]:
         """
         Nhận diện rác ở Pha 1 (PAN_SCAN_TRASH):
-        - OFFLINE_YOLO : chỉ dùng YOLO.
+        - OFFLINE_YOLO : chỉ dùng YOLO (tự phục hồi HYBRID nếu hết hồi chiêu & quota cho phép).
         - ER2_SNAPSHOT : gọi ER-2 (nếu dính 429/lỗi mạng thì tự động fallback sang YOLO).
-        - HYBRID       : chạy YOLO trước; nếu thấy -> kích hoạt xác nhận ER-2 bất đồng bộ đúng 1 lần;
-                         nếu YOLO không thấy gì sau 2 nhịp quét -> gọi ER-2 chọn lọc 1 lần.
+        - HYBRID       : chạy YOLO liên tục; ER-2 chạy nền theo chu kỳ 10s điều chỉnh theo quota project.
         """
+        self.maybe_recover_hybrid()
         if self.active_engine == "OFFLINE_YOLO":
             det = await asyncio.to_thread(self.local_vision.detect_trash_yolo, frame_bgr)
             self.yolo_detection = det
@@ -600,12 +680,13 @@ class AutonomousFSM:
     async def detect_trash_phase3_tracking(self, frame_bgr: np.ndarray) -> dict[str, Any]:
         """
         Bám mục tiêu ở Pha 3 (APPROACH_AND_GRAB):
-        - OFFLINE_YOLO : chạy 100% bằng OpenVINO.
+        - OFFLINE_YOLO : chạy 100% bằng OpenVINO (tự phục hồi HYBRID khi quota cho phép).
         - HYBRID       : OpenVINO chạy liên tục và tiếp quản ngay khi nhìn thấy rác (0 chặn luồng).
-                         Mỗi 10s kích hoạt 1 tác vụ ER-2 bất đồng bộ (tự bỏ qua nếu đang vào tầm kẹp/thả).
+                         Mỗi 10s kiểm tra & điều chỉnh nhịp gọi ER-2 theo quota thực tế của project (tự bỏ qua nếu đang vào tầm kẹp/thả).
                          Nếu OpenVINO chưa thấy (giấy vo tròn hoặc chai ở xa), dùng bộ bám thích ứng ER-2
                          (hoặc tọa độ ER-2) dẫn xe tiến lại gần cho đến khi OpenVINO bắt được và tiếp quản!
         """
+        self.maybe_recover_hybrid()
         if self.active_engine in ("HYBRID", "OFFLINE_YOLO"):
             yolo_det = await asyncio.to_thread(self.local_vision.detect_trash_yolo, frame_bgr)
             self.yolo_detection = yolo_det
@@ -1054,9 +1135,18 @@ class AutonomousFSM:
         return {
             "running": self.running,
             "active_engine": self.active_engine,
+            "desired_engine": self.desired_engine,
             "hybrid_er2_interval_sec": self.hybrid_er2_interval_sec,
+            "hybrid_er2_effective_interval_sec": self.get_effective_er2_interval_sec(),
             "hybrid_er2_next_in_sec": self.get_hybrid_er2_next_in_sec(),
             "hybrid_er2_in_flight": self.is_er2_periodic_in_flight(),
+            "hybrid_fallback_reason": self.hybrid_fallback_reason,
+            "hybrid_auto_recover_pending": (
+                self.desired_engine == "HYBRID"
+                and self.active_engine == "OFFLINE_YOLO"
+                and self.gemini.is_configured()
+                and not self.gemini.is_mission_exhausted()
+            ),
             "er2_guidance_active": self.er2_guidance_active,
             "is_grabbing_or_dropping": self.is_grabbing_or_dropping,
             "phase": self.phase.value,

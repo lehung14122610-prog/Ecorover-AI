@@ -336,15 +336,24 @@ def draw_hud_overlay(
     cv2.addWeighted(overlay, 0.80, canvas, 0.20, 0, canvas)
 
     cd_429 = gemini.get_er2_cooldown_remaining()
-    if cd_429 > 0:
+    slot_wait = gemini.get_next_slot_remaining()
+    if gemini.is_mission_exhausted():
+        er2_txt = f"ER2:LIMIT({gemini.calls_used}/{gemini.max_calls})"
+    elif gemini.is_rpd_exhausted():
+        er2_txt = f"ER2:RPD({gemini.project_rpd_used}/{gemini.project_rpd_limit})"
+    elif cd_429 > 0:
         er2_txt = f"ER2:COOLDOWN {cd_429:.0f}s"
+    elif slot_wait > 0:
+        er2_txt = f"ER2:WAIT {slot_wait:.0f}s"
     elif fsm.active_engine == "HYBRID" and fsm.is_er2_periodic_in_flight():
         er2_txt = "ER2:SCANNING..."
     elif fsm.active_engine == "HYBRID" and (fsm.running or (time.time() - _last_mjpeg_ts) <= 3.5):
         next_in = fsm.get_hybrid_er2_next_in_sec()
-        er2_txt = f"ER2:{fsm.hybrid_er2_interval_sec:.0f}s(next {next_in:.0f}s)"
+        eff_int = fsm.get_effective_er2_interval_sec()
+        er2_txt = f"ER2:{eff_int:.1f}s(next {next_in:.0f}s)" if eff_int != fsm.hybrid_er2_interval_sec else f"ER2:{fsm.hybrid_er2_interval_sec:.0f}s(next {next_in:.0f}s)"
     else:
-        er2_txt = f"ER2:READY({gemini.calls_used}/{gemini.max_calls})"
+        used_lbl = gemini.calls_used if gemini.known else "-"
+        er2_txt = f"ER2:READY({used_lbl}/{gemini.max_calls})"
     dev_short = "iGPU" if vision.device != "cpu" else "CPU"
     yolo_txt = (
         f"OV-{dev_short}:{vision.yolo_fps:.0f}fps"
@@ -493,6 +502,8 @@ async def _hybrid_preview_er2_scheduler() -> None:
     try:
         while True:
             await asyncio.sleep(0.5)
+            if fsm_controller.maybe_recover_hybrid():
+                await broadcast_current_status()
             if (
                 fsm_controller.active_engine == "HYBRID"
                 and not fsm_controller.running
@@ -592,8 +603,11 @@ async def member_session(request: Request):
     gemini_engine.worker.token=bearer[7:] if bearer.startswith("Bearer ") else None
     if gemini_engine.worker.token:
         await gemini_engine.sync_quota_from_worker()
+        fsm_controller.maybe_recover_hybrid()
     else:
         gemini_engine.known=False
+        fsm_controller.active_engine="OFFLINE_YOLO"
+    await broadcast_current_status()
     return {"ok":True,"cloud_ready":gemini_engine.known}
 
 
@@ -843,7 +857,12 @@ async def api_test_single_frame(req: SingleFrameTestRequest | None = None) -> di
         fsm_controller.aruco_detection = aruco_det
 
         er2_det = None
-        if gemini_engine.is_configured() and gemini_engine.get_er2_cooldown_remaining() <= 0:
+        if (
+            gemini_engine.is_configured()
+            and gemini_engine.get_quota_wait_remaining() <= 0
+            and not gemini_engine.is_mission_exhausted()
+            and not gemini_engine.is_rpd_exhausted()
+        ):
             fsm_controller.record_ai_event("ER2", "▶ Soi thử 1 khung hình (HYBRID — gọi Gemini ER-2)...", "warn")
             er2_det = await gemini_engine.analyze_snapshot(
                 frame_bgr=frame,

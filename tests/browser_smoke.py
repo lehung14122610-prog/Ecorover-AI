@@ -94,6 +94,7 @@ def check():
                 assert page.locator("#toggleLiveSessionBtn").is_disabled()
                 assert page.locator("#syncQueue").inner_text() == "0"
                 assert "—" in page.locator("#aiQuotaBadge").inner_text()
+                assert page.locator("#quotaState").inner_text() == "—"
                 page.locator("[data-source=backend_ai]").click()
                 page.locator(".key-btn[data-cmd=G]").click()
                 page.wait_for_function(
