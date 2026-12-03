@@ -1285,6 +1285,7 @@ export default {
         return jsonResponse(request, 200, {
           ok: true,
           service: 'ecorover-ai-api',
+          environment: env.WORKER_ENV || 'production',
           status: 'healthy',
           database: 'firebase-realtime-database',
           features: ['telemetry', 'google-auth-jwt', 'rbac-super-admin', 'authenticated-ai-proxy'],

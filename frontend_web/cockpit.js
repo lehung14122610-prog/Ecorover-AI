@@ -97,9 +97,12 @@
   async function resolveApiEndpoint() {
     const isLocalHost =
       window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-    const candidates = isLocalHost
-      ? [cfg.LOCAL_WORKER_URL || 'http://localhost:8787', cfg.WORKER_URL].filter(Boolean)
-      : [cfg.WORKER_URL, cfg.LOCAL_WORKER_URL].filter(Boolean);
+    const candidates =
+      cfg.PREFER_CONFIGURED_WORKER && cfg.WORKER_URL
+        ? [cfg.WORKER_URL]
+        : isLocalHost
+          ? [cfg.LOCAL_WORKER_URL || 'http://localhost:8787', cfg.WORKER_URL].filter(Boolean)
+          : [cfg.WORKER_URL, cfg.LOCAL_WORKER_URL].filter(Boolean);
 
     for (const base of candidates) {
       try {
@@ -108,13 +111,18 @@
         const res = await fetch(`${base.replace(/\/+$/, '')}/api/health`, { signal: ctrl.signal });
         clearTimeout(timer);
         if (res.ok) {
+          const health = await res.json().catch(() => ({}));
           state.apiBase = base.replace(/\/+$/, '');
+          state.workerEnv = health.environment || (state.apiBase.includes('staging') ? 'staging' : 'production');
           els.apiStatusPill.className = 'status-pill';
           const isLocal = state.apiBase.includes('localhost') || state.apiBase.includes('127.0.0.1');
+          const isStaging = state.workerEnv === 'staging' || state.apiBase.includes('staging');
           els.apiStatusText.removeAttribute('data-i18n');
           els.apiStatusText.textContent = isLocal
             ? i18n().t('apiOnlineLocal')
-            : i18n().t('apiOnlineCloud');
+            : isStaging
+              ? i18n().t('apiOnlineStaging')
+              : i18n().t('apiOnlineCloud');
           syncLiveSummaryInitial();
           return;
         }
@@ -474,7 +482,20 @@
     set('commandState',command ? [command.cmd,command.status,command.reply].filter(Boolean).join(' · ') : '—');
     set('sortingState',(f.carried_type || '—')+' / '+(f.target_zone_id ?? '—'));
     set('observedMarker',[(f.detected_ids || []).join(', ') || '—', f.last_drop ? f.last_drop.reply+' #'+f.last_drop.marker_id : '—'].join(' / '));
-    set('cloudModel',[f.active_engine,data.ai_quota?.provider,data.ai_quota?.model,data.local_vision?.device].filter(Boolean).join(' · '));
+    const backendWorker = (data.worker_url || '').replace(/\/+$/, '');
+    const envMismatch = Boolean(backendWorker && state.apiBase && backendWorker !== state.apiBase);
+    set(
+      'cloudModel',
+      [
+        f.active_engine,
+        data.ai_quota?.provider,
+        data.ai_quota?.model,
+        data.local_vision?.device,
+        envMismatch ? 'ENV MISMATCH' : null
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    );
     const q = data.ai_quota;
     if (!q || q.calls_used == null) {
       set('quotaState', '—');

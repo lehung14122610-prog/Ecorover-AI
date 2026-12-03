@@ -23,10 +23,27 @@ def healthy(url):
         return False
 
 
-def start(stack, cmd, cwd, url):
+def read_frontend_sync_env():
+    """Read non-secret WORKER_URL and optional FIREBASE_WEB_CONFIG_FILE from backend_ai/.env."""
+    env = os.environ.copy()
+    env_file = BACKEND / ".env"
+    if env_file.is_file():
+        for raw in env_file.read_text(encoding="utf-8-sig").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key in ("WORKER_URL", "FIREBASE_WEB_CONFIG_FILE") and val and not env.get(key):
+                env[key] = val
+    return env
+
+
+def start(stack, cmd, cwd, url, env=None):
     if healthy(url):
         return
-    proc = subprocess.Popen(cmd, cwd=cwd)
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env)
 
     def shutdown():
         if proc.poll() is None:
@@ -93,6 +110,7 @@ def main():
             [node, "dev-server.mjs"],
             ROOT / "frontend_web",
             "http://localhost:5500/cockpit",
+            env=read_frontend_sync_env(),
         )
         for route in ("/", "/cockpit", "/admin", "/live", "/features"):
             if not healthy("http://localhost:5500" + route):

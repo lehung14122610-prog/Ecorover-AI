@@ -82,3 +82,23 @@ def test_model_redirect_keeps_team_token_on_original_origin():
     assert not redirect("https://assets.invalid/signed").has_header("Authorization")
     with pytest.raises(ValueError):
         redirect("http://assets.invalid/insecure")
+
+
+def test_launcher_reads_only_nonsecret_frontend_sync_env(tmp_path, monkeypatch):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    import launcher
+
+    (tmp_path / ".env").write_text(
+        "WORKER_URL=https://ecorover-ai-api-staging.lehung14122610.workers.dev\n"
+        "FIREBASE_ID_TOKEN=super-secret-must-not-sync\n"
+        "FIREBASE_WEB_CONFIG_FILE=C:/staging/fb.json\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(launcher, "BACKEND", tmp_path)
+    monkeypatch.delenv("WORKER_URL", raising=False)
+    monkeypatch.delenv("FIREBASE_WEB_CONFIG_FILE", raising=False)
+    monkeypatch.delenv("FIREBASE_ID_TOKEN", raising=False)
+    synced = launcher.read_frontend_sync_env()
+    assert synced["WORKER_URL"] == "https://ecorover-ai-api-staging.lehung14122610.workers.dev"
+    assert synced["FIREBASE_WEB_CONFIG_FILE"] == "C:/staging/fb.json"
+    assert "FIREBASE_ID_TOKEN" not in synced

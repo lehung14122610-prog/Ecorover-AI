@@ -466,6 +466,7 @@ def build_status_payload() -> dict[str, Any]:
         "raw_top": vis_health["raw_top"],
         "robot": robot_client.get_state(),
         "sync_queue": cloud_sync.queue_depth,
+        "worker_url": gemini_engine.worker.url or None,
         "fsm": fsm_controller.get_state(),
         "ai_quota": gemini_engine.get_quota_state(),
         "camera": {

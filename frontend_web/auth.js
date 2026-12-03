@@ -50,13 +50,16 @@
     apiResolvePromise = (async () => {
       const isLocal =
         window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-      const candidates = isLocal
-        ? [
-            cfg.LOCAL_WORKER_URL || 'http://localhost:8787',
-            'http://127.0.0.1:8787',
-            cfg.WORKER_URL
-          ].filter(Boolean)
-        : [cfg.WORKER_URL, cfg.LOCAL_WORKER_URL].filter(Boolean);
+      const candidates =
+        cfg.PREFER_CONFIGURED_WORKER && cfg.WORKER_URL
+          ? [cfg.WORKER_URL]
+          : isLocal
+            ? [
+                cfg.LOCAL_WORKER_URL || 'http://localhost:8787',
+                'http://127.0.0.1:8787',
+                cfg.WORKER_URL
+              ].filter(Boolean)
+            : [cfg.WORKER_URL, cfg.LOCAL_WORKER_URL].filter(Boolean);
 
       const seen = new Set();
       let firstHealthy = null;

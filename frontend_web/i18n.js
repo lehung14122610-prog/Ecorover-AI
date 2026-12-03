@@ -40,6 +40,7 @@
       apiChecking: 'Đang kiểm tra API...',
       apiOnline: 'Worker Sẵn Sàng',
       apiOnlineLocal: 'Worker Local :8787',
+      apiOnlineStaging: 'Worker Staging',
       apiOnlineCloud: 'Worker Cloud',
       apiOffline: 'Mất kết nối Worker',
 
@@ -356,6 +357,7 @@
       apiChecking: 'Checking API...',
       apiOnline: 'Worker Ready',
       apiOnlineLocal: 'Worker Local :8787',
+      apiOnlineStaging: 'Worker Staging',
       apiOnlineCloud: 'Worker Cloud',
       apiOffline: 'Worker Offline',
 

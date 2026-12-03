@@ -152,4 +152,11 @@ test('Worker entrypoint verifies JWT, live membership, request shape, Retry-Afte
   releaseHold();
   holdUpstream = null;
   assert.equal((await firstInFlight).status, 200);
+
+  // Health endpoint exposes Worker environment and authenticated-ai-proxy feature
+  const healthRes = await worker.fetch(new Request('https://worker.invalid/api/health'), {...env, WORKER_ENV: 'staging'});
+  assert.equal(healthRes.status, 200);
+  const healthBody = await healthRes.json();
+  assert.equal(healthBody.environment, 'staging');
+  assert.ok(healthBody.features.includes('authenticated-ai-proxy'));
 });

@@ -6,7 +6,9 @@
   "description": "Cloudflare Worker API Gateway cho dự án EcoRover AI (Firebase RTDB REST + RS256 Web Crypto)",
   "scripts": {
     "dev": "wrangler dev --port 8787",
+    "dev:staging": "wrangler dev --env staging --port 8787",
     "deploy": "wrangler deploy",
+    "deploy:staging": "wrangler deploy --env staging",
     "test:e2e": "node --test tests/*.test.mjs",
     "test:runtime": "node tests/budget.runtime.cjs"
   },
