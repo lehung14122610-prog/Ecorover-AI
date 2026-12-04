@@ -727,6 +727,14 @@ class TrashObjectTracker:
             return None
 
 
+def marker_pose_ok(points, width, height):
+    # Conservative image-plane alignment gate. Range is independently checked by sonar.
+    edges = np.roll(points,-1,axis=0)-points
+    lengths = np.linalg.norm(edges,axis=1)
+    return bool(lengths.min() >= .07*min(width,height) and lengths.min() >= .65*lengths.max()
+                and abs(edges[0,1]) <= .35*lengths[0] and edges[0,0]>0)
+
+
 def detect_aruco_zone(
     frame_bgr: np.ndarray,
     target_id: int = 0,
@@ -822,6 +830,8 @@ def detect_aruco_zone(
                 "source_stream": "ARUCO",
                 "found": True,
                 "marker_id": int(target_id),
+                "detected_ids": flat_ids,
+                "pose_ok": marker_pose_ok(pts,w,h),
                 "target_type": "drop_zone",
                 "confidence": 0.99,
                 "box_2d": metrics["box_2d"],
@@ -832,7 +842,10 @@ def detect_aruco_zone(
                 "zone": metrics["zone"],
             }
 
+    station_centers = [corners[i].reshape(-1,2)[:,0].mean()/w for i,mid in enumerate(flat_ids) if mid in (0,1,2)]
     return {
+        "detected_ids": flat_ids,
+        "station_center": float(np.mean(station_centers)) if station_centers else None,
         "ok": True,
         "engine": "ARUCO_LOCAL",
         "source_stream": "ARUCO",
@@ -947,6 +960,8 @@ class LocalVisionEngine:
         self._ov_model = None
         self._loaded_sig: dict[str, Any] | None = None
         self._last_sig_check_ts: float = 0.0
+        self._device_warmed: bool = False
+        self._cold_fps_only: bool = False
         self._lock = threading.Lock()
 
         self.device, base_dev_label = select_openvino_device(preferred_device)
@@ -959,6 +974,7 @@ class LocalVisionEngine:
         self.yolo_fps: float = 0.0
         self.yolo_error: str | None = None
         self.last_inference_ms: float = 0.0
+        self.warmup_ms: float = 0.0
         self.export_count: int = 0
         self.loaded_classes: dict[int, str] = {}
         self.last_raw_top: str = "RAW: none"
@@ -1073,8 +1089,10 @@ class LocalVisionEngine:
                 self._ov_model = ov_model
                 self._loaded_sig = sig
                 self._last_sig_check_ts = time.monotonic()
+                self._device_warmed = False
+                self._cold_fps_only = False
                 self.yolo_model_name = ov_dir.name
-                self.yolo_status = "READY"
+                self.yolo_status = "WARMING_UP"
                 self.yolo_error = None
                 return self._ov_model
             except Exception as exc:
@@ -1092,12 +1110,28 @@ class LocalVisionEngine:
         self.device = "cpu"
         self.device_label = f"OpenVINO CPU Fallback ({self.imgsz}px)"
         self._ov_model = None
+        self._device_warmed = False
+        self._cold_fps_only = False
+        self.yolo_fps = 0.0
 
     def warmup(self) -> dict[str, Any]:
-        """Nạp/export OpenVINO ngay khi bật Backend AI và chạy khung hình mồi trên Intel GPU (hoặc fallback CPU)."""
+        """Nạp/export OpenVINO ngay khi bật Backend AI, biên dịch trên Intel GPU (hoặc fallback CPU) rồi đo FPS thực sau warmup."""
         try:
+            self.yolo_status = "WARMING_UP"
             dummy = np.zeros((480, 640, 3), dtype=np.uint8)
-            self.detect_trash_yolo(dummy, use_temporal_tracker=False)
+            # Lượt 1: biên dịch kernel OpenVINO (GPU.0/CPU) — không tính thời gian biên dịch vào FPS
+            compile_res = self.detect_trash_yolo(
+                dummy, use_temporal_tracker=False, update_fps=False
+            )
+            if not compile_res.get("ok"):
+                return self.get_health()
+            # Lượt 2-3: đo FPS ổn định sau khi đã biên dịch xong
+            self.yolo_fps = 0.0
+            self._cold_fps_only = False
+            for _ in range(2):
+                self.detect_trash_yolo(
+                    dummy, use_temporal_tracker=False, update_fps=True
+                )
             self.tracker.reset()
         except Exception as exc:
             self.yolo_status = "ERROR"
@@ -1125,6 +1159,7 @@ class LocalVisionEngine:
             "yolo_error": self.yolo_error,
             "raw_top": self.last_raw_top,
             "last_inference_ms": round(self.last_inference_ms, 1),
+            "warmup_ms": round(self.warmup_ms, 1),
             "device": self.device_label,
             "device_code": self.device,
             "gpu_fallback_reason": self.gpu_fallback_reason,
@@ -1147,6 +1182,7 @@ class LocalVisionEngine:
         self,
         frame_bgr: np.ndarray,
         use_temporal_tracker: bool = True,
+        update_fps: bool = True,
     ) -> dict[str, Any]:
         """
         Suy luận OpenVINO YOLO26s (`imgsz=640`, ngưỡng nội bộ `conf=0.15` để lấy chuỗi debug `raw_top`),
@@ -1203,7 +1239,8 @@ class LocalVisionEngine:
                     )
                 else:
                     raise
-            self.yolo_status = "READY"
+            if update_fps:
+                self.yolo_status = "READY"
             self.yolo_error = None
         except Exception as exc:
             self.yolo_status = "ERROR"
@@ -1229,9 +1266,22 @@ class LocalVisionEngine:
             }
 
         dt_ms = (time.perf_counter() - t0) * 1000.0
-        self.last_inference_ms = dt_ms
-        inst_fps = 1000.0 / max(1.0, dt_ms)
-        self.yolo_fps = inst_fps if self.yolo_fps <= 0.1 else (self.yolo_fps * 0.7 + inst_fps * 0.3)
+        was_cold = not self._device_warmed
+        self._device_warmed = True
+        if not update_fps:
+            self.warmup_ms = dt_ms
+        else:
+            self.last_inference_ms = dt_ms
+            inst_fps = 1000.0 / max(1.0, dt_ms)
+            if was_cold and dt_ms > 1000.0:
+                self.warmup_ms = dt_ms
+                self.yolo_fps = max(0.1, inst_fps)
+                self._cold_fps_only = True
+            elif self.yolo_fps <= 0.1 or self._cold_fps_only:
+                self.yolo_fps = inst_fps
+                self._cold_fps_only = False
+            else:
+                self.yolo_fps = self.yolo_fps * 0.7 + inst_fps * 0.3
 
         raw_items: list[dict[str, Any]] = []
         names = self.loaded_classes or getattr(ov_model, "names", {}) or {}

@@ -33,6 +33,45 @@ const ROUTE_MAP = {
   '/admin/': '/admin.html'
 };
 
+function buildLocalConfigOverride() {
+  const rawWorker = String(process.env.WORKER_URL || '').trim().replace(/\/+$/, '');
+  const fbPath = String(process.env.FIREBASE_WEB_CONFIG_FILE || '').trim();
+  const lines = [];
+  if (rawWorker) {
+    try {
+      const u = new URL(rawWorker);
+      const safe =
+        u.protocol === 'https:' ||
+        (u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1'));
+      if (safe && !u.username && !u.password) {
+        const envName =
+          u.hostname === 'localhost' || u.hostname === '127.0.0.1'
+            ? 'local'
+            : u.hostname.includes('staging')
+              ? 'staging'
+              : 'production';
+        lines.push(`window.ECOROVER_CONFIG.WORKER_URL = ${JSON.stringify(rawWorker)};`);
+        lines.push(`window.ECOROVER_CONFIG.PREFER_CONFIGURED_WORKER = true;`);
+        lines.push(`window.ECOROVER_CONFIG.ENVIRONMENT = ${JSON.stringify(envName)};`);
+      }
+    } catch {}
+  }
+  if (fbPath) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(fbPath, 'utf8'));
+      const allowed = ['apiKey', 'authDomain', 'databaseURL', 'projectId', 'storageBucket', 'messagingSenderId', 'appId', 'measurementId'];
+      const clean = {};
+      for (const k of allowed) {
+        if (typeof parsed[k] === 'string' && parsed[k].trim()) clean[k] = parsed[k].trim();
+      }
+      if (clean.apiKey && clean.projectId && clean.databaseURL) {
+        lines.push(`window.ECOROVER_CONFIG.FIREBASE_CONFIG = ${JSON.stringify(clean)};`);
+      }
+    } catch {}
+  }
+  return lines.length ? `\n// Local dev-server runtime sync (non-secret)\n${lines.join('\n')}\n` : '';
+}
+
 const server = http.createServer((req, res) => {
   const urlObj = new URL(req.url || '/', `http://localhost:${PORT}`);
   const mappedPath = ROUTE_MAP[urlObj.pathname] || urlObj.pathname;
@@ -52,15 +91,19 @@ const server = http.createServer((req, res) => {
       return;
     }
     const ext = path.extname(filePath).toLowerCase();
+    const body =
+      mappedPath === '/config.js'
+        ? Buffer.concat([content, Buffer.from(buildLocalConfigOverride(), 'utf8')])
+        : content;
     res.writeHead(200, {
       'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
       'Cache-Control': 'no-cache'
     });
-    res.end(content);
+    res.end(body);
   });
 });
 
-server.listen(PORT, () => {
+server.listen(PORT, "127.0.0.1", () => {
   console.log(`[EcoRover Web] Đang chạy tại:`);
   console.log(`  -> Trang chủ:  http://localhost:${PORT}/`);
   console.log(`  -> Buồng lái:  http://localhost:${PORT}/cockpit`);

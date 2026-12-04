@@ -4,3 +4,24 @@ compatibility_date = "2025-01-01"
 
 [observability]
 enabled = true
+
+[vars]
+WORKER_ENV = "production"
+
+[[durable_objects.bindings]]
+name = "AI_BUDGET"
+class_name = "AiBudget"
+
+[[migrations]]
+tag = "ai-v1"
+new_sqlite_classes = ["AiBudget"]
+
+[env.staging]
+name = "ecorover-ai-api-staging"
+
+[env.staging.vars]
+WORKER_ENV = "staging"
+
+[[env.staging.durable_objects.bindings]]
+name = "AI_BUDGET"
+class_name = "AiBudget"

@@ -7,7 +7,6 @@
  */
 (function () {
   const cfg = window.ECOROVER_CONFIG || {};
-  const SOLE_SUPER_ADMIN_EMAIL = 'lehung14122610@gmail.com';
   const STEALTH_PREF_KEY = 'ecorover_stealth_badge_pref';
 
   const DEFAULT_PERMS = {
@@ -34,19 +33,6 @@
     return String(email || '').trim().toLowerCase();
   }
 
-  function isRootSuperEmail(email) {
-    return normalizeEmail(email) === SOLE_SUPER_ADMIN_EMAIL;
-  }
-
-  function readLocalStealthPref() {
-    try {
-      const v = localStorage.getItem(STEALTH_PREF_KEY);
-      if (v === 'false') return false;
-      if (v === 'true') return true;
-    } catch {}
-    return true;
-  }
-
   function emitChange() {
     window.dispatchEvent(
       new CustomEvent('ecorover:authchange', {
@@ -64,13 +50,16 @@
     apiResolvePromise = (async () => {
       const isLocal =
         window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-      const candidates = isLocal
-        ? [
-            cfg.LOCAL_WORKER_URL || 'http://localhost:8787',
-            'http://127.0.0.1:8787',
-            cfg.WORKER_URL
-          ].filter(Boolean)
-        : [cfg.WORKER_URL, cfg.LOCAL_WORKER_URL].filter(Boolean);
+      const candidates =
+        cfg.PREFER_CONFIGURED_WORKER && cfg.WORKER_URL
+          ? [cfg.WORKER_URL]
+          : isLocal
+            ? [
+                cfg.LOCAL_WORKER_URL || 'http://localhost:8787',
+                'http://127.0.0.1:8787',
+                cfg.WORKER_URL
+              ].filter(Boolean)
+            : [cfg.WORKER_URL, cfg.LOCAL_WORKER_URL].filter(Boolean);
 
       const seen = new Set();
       let firstHealthy = null;
@@ -121,14 +110,21 @@
       ? existingApps[0]
       : appMod.initializeApp(cfg.FIREBASE_CONFIG);
     authState.firebaseAuth = authMod.getAuth(authState.firebaseApp);
+    if (['localhost','127.0.0.1'].includes(location.hostname) && location.port==='5500') {
+      authMod.onIdTokenChanged(authState.firebaseAuth, async user => {
+        const token=user ? await user.getIdToken() : '';
+        await fetch('http://127.0.0.1:8000/api/member-session',{
+          method:'POST',headers:token ? {Authorization:'Bearer '+token} : {}
+        }).catch(()=>{});
+      });
+    }
     authState._authMod = authMod;
     return authState.firebaseAuth;
   }
 
   function buildFallbackUserFromFirebase(fbUser) {
     const email = normalizeEmail(fbUser.email);
-    const rootSuper = isRootSuperEmail(email);
-    const role = rootSuper ? 'super_admin' : 'user';
+    const role = 'user';
     return {
       uid: fbUser.uid,
       email,
@@ -137,7 +133,7 @@
       role,
       permissions: { ...DEFAULT_PERMS[role] },
       status: 'active',
-      stealth_badge: rootSuper ? readLocalStealthPref() : false,
+      stealth_badge: false,
       synced_with_worker: false
     };
   }
@@ -284,12 +280,8 @@
     }
   }
 
-  async function getAuthHeaders(manualSecret = '') {
+  async function getAuthHeaders() {
     const headers = { 'Content-Type': 'application/json' };
-    const cleanSecret = String(manualSecret || '').trim();
-    if (cleanSecret) {
-      headers['x-ecorover-secret'] = cleanSecret;
-    }
     const token = await getIdToken(false);
     if (token) {
       headers.Authorization = `Bearer ${token}`;

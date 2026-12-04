@@ -17,7 +17,7 @@ def generate_aruco_marker_png(
     marker_id: int = 0,
 ) -> Path:
     base_dir = Path(__file__).resolve().parent
-    out_file = Path(output_path) if output_path else (base_dir / "assets" / "aruco_zone_id0.png")
+    out_file = Path(output_path) if output_path else (base_dir / "assets" / f"aruco_zone_id{marker_id}.png")
     out_file.parent.mkdir(parents=True, exist_ok=True)
 
     inner_size = canvas_size - 2 * border_px
@@ -42,5 +42,5 @@ def generate_aruco_marker_png(
 
 
 if __name__ == "__main__":
-    saved = generate_aruco_marker_png()
-    print(f"[OK] Đã tạo ảnh ArUco ID=0 (600x600px): {saved}")
+    for marker_id in range(3):
+        print(generate_aruco_marker_png(marker_id=marker_id))

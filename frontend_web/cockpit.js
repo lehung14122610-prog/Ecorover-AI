@@ -17,10 +17,13 @@
     autoHuntRunning: false,
     showAmbientBoxes: false,
     er2CooldownUntil: 0,
+    er2NextSlotUntil: 0,
+    lastQuota: null,
+    lastFsm: null,
     lastBackendUartTs: 0,
     lastAiEventId: 0,
     videoSource: 'mock', // 'mock' | 'webcam' | 'esp32' | 'backend_ai'
-    espIp: '192.168.4.1',
+    espIp: '', robotMode:'SIMULATOR',
     espConnected: false,
     driveCmd: 'S',
     clawClosed: false,
@@ -79,16 +82,12 @@
       aiDetectionReadout: document.getElementById('aiDetectionReadout'),
       uartLogBox: document.getElementById('uartLogBox'),
       clearUartBtn: document.getElementById('clearUartBtn'),
-      secretInput: document.getElementById('secretInput'),
-      toggleSecretBtn: document.getElementById('toggleSecretBtn'),
       sessionTitleInput: document.getElementById('sessionTitleInput'),
       newSessionBtn: document.getElementById('newSessionBtn'),
       activeSessionBadge: document.getElementById('activeSessionBadge'),
       statItemsVal: document.getElementById('statItemsVal'),
       statPlasticVal: document.getElementById('statPlasticVal'),
       statCo2Val: document.getElementById('statCo2Val'),
-      wasteTypeSelect: document.getElementById('wasteTypeSelect'),
-      captureLogBtn: document.getElementById('captureLogBtn'),
       capturePreviewBox: document.getElementById('capturePreviewBox'),
       cloudToast: document.getElementById('cloudToast'),
       resetDemoBtn: document.getElementById('resetDemoBtn')
@@ -98,9 +97,12 @@
   async function resolveApiEndpoint() {
     const isLocalHost =
       window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-    const candidates = isLocalHost
-      ? [cfg.LOCAL_WORKER_URL || 'http://localhost:8787', cfg.WORKER_URL].filter(Boolean)
-      : [cfg.WORKER_URL, cfg.LOCAL_WORKER_URL].filter(Boolean);
+    const candidates =
+      cfg.PREFER_CONFIGURED_WORKER && cfg.WORKER_URL
+        ? [cfg.WORKER_URL]
+        : isLocalHost
+          ? [cfg.LOCAL_WORKER_URL || 'http://localhost:8787', cfg.WORKER_URL].filter(Boolean)
+          : [cfg.WORKER_URL, cfg.LOCAL_WORKER_URL].filter(Boolean);
 
     for (const base of candidates) {
       try {
@@ -109,13 +111,18 @@
         const res = await fetch(`${base.replace(/\/+$/, '')}/api/health`, { signal: ctrl.signal });
         clearTimeout(timer);
         if (res.ok) {
+          const health = await res.json().catch(() => ({}));
           state.apiBase = base.replace(/\/+$/, '');
+          state.workerEnv = health.environment || (state.apiBase.includes('staging') ? 'staging' : 'production');
           els.apiStatusPill.className = 'status-pill';
           const isLocal = state.apiBase.includes('localhost') || state.apiBase.includes('127.0.0.1');
+          const isStaging = state.workerEnv === 'staging' || state.apiBase.includes('staging');
           els.apiStatusText.removeAttribute('data-i18n');
           els.apiStatusText.textContent = isLocal
             ? i18n().t('apiOnlineLocal')
-            : i18n().t('apiOnlineCloud');
+            : isStaging
+              ? i18n().t('apiOnlineStaging')
+              : i18n().t('apiOnlineCloud');
           syncLiveSummaryInitial();
           return;
         }
@@ -139,6 +146,21 @@
           renderSessionBadge();
         }
         const src = data.active_session || data.summary;
+        const counts=src.by_type || {};
+        for (const [id,key] of [['countBottles','plastic_bottle'],['countCans','aluminum_can'],['countPaper','paper']]) {
+          document.getElementById(id).textContent=String(counts[key] || 0);
+        }
+        const latest=(data.recent_logs || []).find(e=>e.image_base64 && (!data.active_session || e.session_id===data.active_session.session_id));
+        if (latest && state.lastEvidence!==latest.log_id && /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(latest.image_base64)) {
+          const image=new Image();
+          image.className='capture-thumb';
+          image.alt=latest.waste_type;
+          image.src=latest.image_base64;
+          const caption=document.createElement('span');
+          caption.textContent=[latest.source,latest.waste_type].filter(Boolean).join(' · ');
+          els.capturePreviewBox.replaceChildren(image,caption);
+          state.lastEvidence=latest.log_id;
+        }
         state.stats = {
           items: Number(src.total_items || 0),
           plastic: Number(src.total_plastic_grams || 0),
@@ -162,13 +184,8 @@
       now.toTimeString().slice(0, 8) + '.' + String(now.getMilliseconds()).padStart(3, '0');
     const line = document.createElement('div');
     line.className = 'uart-line';
-    const modeTag =
-      state.videoSource === 'backend_ai'
-        ? 'AI:8000'
-        : state.videoSource === 'esp32' && state.espConnected
-          ? 'ESP32'
-          : 'SIM';
-    line.innerHTML = `<span class="uart-time">${ts}</span><span class="uart-cmd">TX &rarr; ${cmd}\\n</span><span class="uart-meta">[${modeTag}${note ? ' • ' + note : ''}]</span>`;
+    const modeTag = state.videoSource === 'mock' ? 'SIMULATOR' : state.robotMode;
+    line.textContent = `${ts}  ${cmd}  [${modeTag}] ${note}`;
     els.uartLogBox.prepend(line);
     while (els.uartLogBox.children.length > 80) {
       els.uartLogBox.removeChild(els.uartLogBox.lastChild);
@@ -223,26 +240,63 @@
     }
 
     if (quota) {
+      state.lastQuota = quota;
+      const callsUsed = quota.calls_used ?? '—';
+      const maxCalls = quota.max_calls ?? 200;
       if (els.aiQuotaBadge) {
-        els.aiQuotaBadge.textContent = `${quota.calls_used || 0}/${quota.max_calls || 40}`;
+        els.aiQuotaBadge.textContent = `${callsUsed}/${maxCalls}`;
+        const rpmTxt =
+          quota.project_rpm_used != null && quota.project_rpm_limit != null
+            ? `RPM ${quota.project_rpm_used}/${quota.project_rpm_limit}`
+            : 'RPM —';
+        const rpdTxt =
+          quota.project_rpd_used != null && quota.project_rpd_limit != null
+            ? `RPD ${quota.project_rpd_used}/${quota.project_rpd_limit}`
+            : 'RPD —';
+        els.aiQuotaBadge.title = `Mission ${callsUsed}/${maxCalls} • ${rpmTxt} • ${rpdTxt}`;
       }
       if (typeof quota.er2_cooldown_until === 'number') {
         state.er2CooldownUntil = quota.er2_cooldown_until;
       }
-      renderEr2CooldownBadge(quota.calls_used || 0, quota.max_calls || 40);
+      const slotSec = Number(quota.next_slot_in_sec || 0);
+      state.er2NextSlotUntil = slotSec > 0 ? Date.now() / 1000 + slotSec : 0;
+      renderEr2CooldownBadge(quota, state.lastFsm);
     }
   }
 
-  function renderEr2CooldownBadge(callsUsed, maxCalls) {
+  function renderEr2CooldownBadge(quota = state.lastQuota, fsm = state.lastFsm) {
     if (!els.er2StreamPill) return;
+    const q = quota || {};
+    const callsUsed = q.calls_used ?? '—';
+    const maxCalls = q.max_calls ?? 200;
     const rem = Math.max(0, Math.ceil(state.er2CooldownUntil - Date.now() / 1000));
-    if (rem > 0) {
+    const slotRem = Math.max(0, Math.ceil(state.er2NextSlotUntil - Date.now() / 1000));
+    const hasProj = q.project_rpm_limit != null && q.project_rpd_limit != null;
+    const recoverTag = fsm?.hybrid_auto_recover_pending ? ' → HYBRID' : '';
+
+    if (q.status === 'LIMIT_REACHED') {
       els.er2StreamPill.className = 'stream-badge stream-er2 cooldown';
-      els.er2StreamPill.textContent = `🟠 ${i18n().t('er2StreamCooldown')}: ${rem}s (429)`;
+      els.er2StreamPill.textContent = `🔴 ER-2 ${callsUsed}/${maxCalls}`;
+    } else if (q.status === 'RPD_LIMIT_REACHED') {
+      els.er2StreamPill.className = 'stream-badge stream-er2 cooldown';
+      const rpdPair = `${q.project_rpd_used ?? '—'}/${q.project_rpd_limit ?? 20}`;
+      els.er2StreamPill.textContent = `🟠 ${i18n().t('er2RpdFull')}: ${rpdPair}`;
+    } else if (rem > 0) {
+      els.er2StreamPill.className = 'stream-badge stream-er2 cooldown';
+      els.er2StreamPill.textContent = `🟠 ${i18n().t('er2StreamCooldown')}: ${rem}s${recoverTag}`;
+    } else if (slotRem > 0) {
+      els.er2StreamPill.className = 'stream-badge stream-er2 cooldown';
+      const rpmPair = hasProj ? ` (${q.project_rpm_used}/${q.project_rpm_limit} RPM)` : '';
+      els.er2StreamPill.textContent = `⏳ ${i18n().t('er2Pacing')}: ${slotRem}s${rpmPair}`;
     } else {
       els.er2StreamPill.className = 'stream-badge stream-er2';
-      const usedTxt = callsUsed !== undefined ? ` (${callsUsed}/${maxCalls || 40})` : '';
-      els.er2StreamPill.textContent = `🔵 ${i18n().t('er2StreamReady')}${usedTxt}`;
+      if (callsUsed === '—') {
+        els.er2StreamPill.textContent = 'ER-2 —';
+      } else if (hasProj) {
+        els.er2StreamPill.textContent = `ER-2 (${callsUsed}/${maxCalls} · ${q.project_rpm_used}/${q.project_rpm_limit} RPM · ${q.project_rpd_used}/${q.project_rpd_limit} RPD)`;
+      } else {
+        els.er2StreamPill.textContent = `ER-2 (${callsUsed}/${maxCalls})`;
+      }
     }
   }
 
@@ -257,14 +311,27 @@
     if (els.aiTermStatusBadge) {
       const ovFps = localVision ? `${Math.round(Number(localVision.yolo_fps || 0))} FPS` : '-- FPS';
       const ovDev = localVision && localVision.device_code && localVision.device_code !== 'cpu' ? 'iGPU' : 'CPU';
-      let er2Status = 'ER-2 sẵn sàng';
-      if (quota && Number(quota.er2_429_cooldown_sec || 0) > 0) {
-        er2Status = `ER-2 429 (${Math.ceil(quota.er2_429_cooldown_sec)}s)`;
+      let er2Status = fsm?.active_engine || '—';
+      const cdSec = Number(quota?.cooldown_remaining_sec || quota?.er2_429_cooldown_sec || 0);
+      const slotSec = Number(quota?.next_slot_in_sec || 0);
+      if (quota && quota.status === 'LIMIT_REACHED') {
+        er2Status = `ER-2 ${quota.calls_used}/${quota.max_calls}`;
+      } else if (quota && quota.status === 'RPD_LIMIT_REACHED') {
+        er2Status = `ER-2 RPD ${quota.project_rpd_used}/${quota.project_rpd_limit}`;
+      } else if (cdSec > 0) {
+        er2Status = fsm?.hybrid_auto_recover_pending
+          ? `OFFLINE → HYBRID (${Math.ceil(cdSec)}s)`
+          : `ER-2 Cooldown (${Math.ceil(cdSec)}s)`;
+      } else if (slotSec > 0) {
+        er2Status = `ER-2 chờ slot (${Math.ceil(slotSec)}s)`;
       } else if (fsm && fsm.hybrid_er2_in_flight) {
         er2Status = 'ER-2 ĐANG GỌI...';
       } else if (fsm && fsm.active_engine === 'HYBRID') {
         const nextSec = Math.ceil(Number(fsm.hybrid_er2_next_in_sec || 0));
-        er2Status = nextSec > 0 ? `ER-2 sau ${nextSec}s` : `ER-2 chu kỳ ${Math.round(fsm.hybrid_er2_interval_sec || 10)}s`;
+        const baseSec = Math.round(Number(fsm.hybrid_er2_interval_sec || 10));
+        const effSec = Number(fsm.hybrid_er2_effective_interval_sec || baseSec);
+        const cycleLabel = effSec > baseSec ? `${baseSec}s/${effSec}s` : `${baseSec}s`;
+        er2Status = nextSec > 0 ? `ER-2 ${cycleLabel} (sau ${nextSec}s)` : `ER-2 chu kỳ ${cycleLabel}`;
       }
       els.aiTermStatusBadge.textContent = `OV-${ovDev} ${ovFps} • ${er2Status}`;
       els.aiTermStatusBadge.classList.toggle('scanning', Boolean(fsm && fsm.hybrid_er2_in_flight));
@@ -313,15 +380,21 @@
   }
 
   function updateFsmUi(fsm, quota, robot, localVision, aiEvents) {
+    if (fsm) state.lastFsm = fsm;
     updateDualStreamBadges(localVision, quota);
     renderAiVisionTerminal(aiEvents, fsm, localVision, quota);
 
     if (robot) {
+      state.robotMode = robot.mode;
+      state.espConnected = robot.connected === true;
+      state.espIp = robot.esp32_ip;
+      if (document.activeElement !== els.espIpInput && !els.espIpInput.value) els.espIpInput.value = robot.esp32_ip;
+      if (state.videoSource !== 'mock') updateDriveBadge(robot.drive_state);
       if (typeof robot.cam_angle === 'number' && state.videoSource === 'backend_ai') {
         setCamAngleUI(robot.cam_angle, false);
       }
-      if (typeof robot.distance_cm === 'number' && state.videoSource === 'backend_ai') {
-        els.hudSonarVal.textContent = `${Math.round(robot.distance_cm)} cm`;
+      if (state.videoSource !== 'mock') {
+        els.hudSonarVal.textContent = robot.distance_cm == null ? robot.distance_status : `${Math.round(robot.distance_cm)} cm`;
       }
       if (robot.last_ts && robot.last_ts > state.lastBackendUartTs) {
         state.lastBackendUartTs = robot.last_ts;
@@ -343,34 +416,10 @@
         : 'btn btn-primary';
     }
 
-    if (els.toggleLiveSessionBtn) {
-      const liveBtnKey = state.liveSessionActive ? 'btnLiveSessionOff' : 'btnLiveSessionOn';
-      els.toggleLiveSessionBtn.setAttribute('data-i18n', liveBtnKey);
-      els.toggleLiveSessionBtn.textContent = i18n().t(liveBtnKey);
-      els.toggleLiveSessionBtn.className = state.liveSessionActive
-        ? 'btn btn-danger-outline'
-        : 'btn btn-violet';
-    }
-
-    if (els.liveSessionStatusPill && els.liveSessionStatsText) {
-      const streaming = Boolean(liveSess.active && liveSess.status === 'STREAMING');
-      const isErr = liveSess.status === 'ERROR';
-      els.liveSessionStatusPill.className = streaming
-        ? 'ai-live-pill streaming'
-        : isErr
-          ? 'ai-live-pill error'
-          : 'ai-live-pill';
-      if (liveSess.status && liveSess.status !== 'IDLE') {
-        els.liveSessionStatusPill.removeAttribute('data-i18n');
-        els.liveSessionStatusPill.textContent = `LIVE: ${liveSess.status}`;
-      } else {
-        els.liveSessionStatusPill.setAttribute('data-i18n', 'liveSessionIdle');
-        els.liveSessionStatusPill.textContent = i18n().t('liveSessionIdle');
-      }
-      els.liveSessionStatsText.textContent =
-        `${liveSess.frames_sent || 0} frames • ${liveSess.tool_calls_count || 0} tools`;
-    }
-
+    els.toggleLiveSessionBtn.disabled=true;
+    els.liveSessionStatusPill.textContent=i18n().t('liveDisabled');
+    els.liveSessionStatusPill.setAttribute('data-i18n','liveDisabled');
+    els.liveSessionStatsText.textContent='';
     if (fsm.active_engine && els.aiEngineSelect && document.activeElement !== els.aiEngineSelect) {
       els.aiEngineSelect.value = fsm.active_engine;
     }
@@ -410,9 +459,61 @@
       }
     }
 
-    if (fsm.last_cloud_sync && fsm.last_cloud_sync.ok) {
+    if (fsm.last_cloud_sync?.status === "delivered" && state.lastCloudEvent !== fsm.last_cloud_sync.event_id) {
+      state.lastCloudEvent=fsm.last_cloud_sync.event_id;
       syncLiveSummaryInitial();
     }
+  }
+
+  function renderTelemetry(data) {
+    const set = (id,text) => { const el = document.getElementById(id); if (el) el.textContent=text; };
+    const r=data?.robot, f=data?.fsm;
+    if (!r || !f) {
+      for (const id of ['roverLink','frameSource','commandState','lineState','sonarState','sortingState','observedMarker','cloudModel','quotaState','syncQueue']) set(id,'—');
+      return;
+    }
+    const active=r.pending && !['Q','T','H'].includes(r.pending.cmd) ? r.pending : null;
+    const command=active || (r.safety_blocked && r.last_fault) || r.last_actuation;
+    set('roverLink',[r.mode,r.network,r.esp32_ip,r.mode==='ESP32_HTTP' && !r.connected ? i18n().t('linkOffline') : '',r.safety_blocked ? i18n().t('safetyBlocked') : ''].filter(Boolean).join(' · '));
+    set('frameSource',[data.camera?.source,data.camera?.using_synthetic ? 'SIMULATOR' : data.camera?.fresh ? 'LIVE' : '—'].join(' · '));
+    set('lineState',r.line ? [...r.line].map(bit=>bit==='1'?'●':'○').join(' ') : '—');
+    document.getElementById('lineState').setAttribute('aria-label',r.line || '—');
+    set('sonarState',r.distance_cm == null ? r.distance_status : r.distance_cm+' cm');
+    set('commandState',command ? [command.cmd,command.status,command.reply].filter(Boolean).join(' · ') : '—');
+    set('sortingState',(f.carried_type || '—')+' / '+(f.target_zone_id ?? '—'));
+    set('observedMarker',[(f.detected_ids || []).join(', ') || '—', f.last_drop ? f.last_drop.reply+' #'+f.last_drop.marker_id : '—'].join(' / '));
+    const backendWorker = (data.worker_url || '').replace(/\/+$/, '');
+    const envMismatch = Boolean(backendWorker && state.apiBase && backendWorker !== state.apiBase);
+    set(
+      'cloudModel',
+      [
+        f.active_engine,
+        data.ai_quota?.provider,
+        data.ai_quota?.model,
+        data.local_vision?.device,
+        envMismatch ? 'ENV MISMATCH' : null
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    );
+    const q = data.ai_quota;
+    if (!q || q.calls_used == null) {
+      set('quotaState', '—');
+    } else {
+      const parts = [
+        `${q.calls_used}/${q.max_calls ?? 200}`,
+        q.project_rpm_limit != null ? `RPM ${q.project_rpm_used ?? 0}/${q.project_rpm_limit}` : null,
+        q.project_rpd_limit != null ? `RPD ${q.project_rpd_used ?? 0}/${q.project_rpd_limit}` : null,
+        f.hybrid_er2_effective_interval_sec ? `${f.hybrid_er2_effective_interval_sec}s` : null,
+        Number(q.cooldown_remaining_sec || 0) > 0
+          ? `Retry ${Math.ceil(q.cooldown_remaining_sec)}s${f.hybrid_auto_recover_pending ? ' → HYBRID' : ''}`
+          : Number(q.next_slot_in_sec || 0) > 0
+            ? `Slot ${Math.ceil(q.next_slot_in_sec)}s`
+            : q.status,
+      ].filter(Boolean);
+      set('quotaState', parts.join(' · '));
+    }
+    set('syncQueue',String(data.sync_queue ?? '—'));
   }
 
   function connectBackendAiWebSocket() {
@@ -434,10 +535,13 @@
       aiWs.onmessage = (ev) => {
         try {
           const data = JSON.parse(ev.data);
+          renderTelemetry(data);
           updateFsmUi(data.fsm, data.ai_quota, data.robot, data.local_vision, data.ai_events);
         } catch {}
       };
       aiWs.onclose = () => {
+        state.espConnected = false;
+        renderTelemetry(null);
         setAiOnlineBadge(false);
         clearTimeout(aiReconnectTimer);
         aiReconnectTimer = setTimeout(connectBackendAiWebSocket, 4000);
@@ -456,10 +560,20 @@
     const cmd = String(rawCmd || '').trim();
     if (!cmd) return;
 
-    if (cmd === 'S' && state.aiOnline) {
-      fetch(`${state.aiBase}/api/emergency-stop`, { method: 'POST' }).catch(() => {});
+    if (state.videoSource !== 'mock' || (cmd === 'S' && state.robotMode === 'ESP32_HTTP')) {
+      if (!state.aiOnline) return appendUartLog(cmd, 'Backend offline');
+      clearTimeout(sliderTimer);
+      appendUartLog(cmd, 'pending');
+      try {
+        const res = await fetch(state.aiBase + (cmd === 'S' ? '/api/emergency-stop' : '/api/cmd'), {
+          method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd})
+        });
+        const data = await res.json();
+        appendUartLog(cmd, data.entry?.reply || data.robot_reply || 'failed');
+        if (data.ok && data.robot) updateFsmUi(null,null,data.robot,null,[]);
+      } catch { appendUartLog(cmd,'failed'); }
+      return;
     }
-
     if (['F', 'B', 'L', 'R', 'S'].includes(cmd)) {
       state.driveCmd = cmd;
       updateDriveBadge(cmd);
@@ -483,45 +597,7 @@
       els.hudSonarVal.textContent = `${state.sonarCm} cm`;
     }
 
-    if (state.aiOnline && cmd !== 'S') {
-      try {
-        const res = await fetch(`${state.aiBase}/api/cmd`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ cmd })
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (data.entry && data.entry.timestamp) {
-            state.lastBackendUartTs = data.entry.timestamp;
-          }
-          appendUartLog(cmd, data.entry ? data.entry.reply : 'AI_OK');
-          return;
-        }
-      } catch {}
-    }
-
-    let transportNote = '';
-    if (state.videoSource === 'esp32' || state.espConnected) {
-      const ip = (els.espIpInput.value || state.espIp).trim();
-      if (ip) {
-        try {
-          const ctrl = new AbortController();
-          const tId = setTimeout(() => ctrl.abort(), 1200);
-          await fetch(`http://${ip}/cmd?c=${encodeURIComponent(cmd)}`, {
-            method: 'GET',
-            mode: 'no-cors',
-            signal: ctrl.signal
-          });
-          clearTimeout(tId);
-          transportNote = `HTTP ${ip}`;
-        } catch {
-          transportNote = 'ESP32 timeout';
-        }
-      }
-    }
-
-    appendUartLog(cmd, transportNote);
+    appendUartLog(cmd,'SIMULATOR');
   }
 
   function setCamAngleUI(deg, emitCommand = true) {
@@ -570,10 +646,8 @@
         state.videoSource = 'mock';
       }
     } else if (source === 'esp32') {
-      const ip = (els.espIpInput.value || '192.168.4.1').trim();
-      state.espIp = ip;
-      state.espConnected = true;
-      els.espStreamImg.src = `http://${ip}:81/stream`;
+      if (!state.espConnected) { setToast('ESP32 offline',true); return; }
+      els.espStreamImg.src = `http://${state.espIp}:81/stream`;
       state.videoSource = 'esp32';
     } else if (source === 'backend_ai') {
       els.aiStreamImg.src = `${state.aiBase}/video_feed?t=${Date.now()}`;
@@ -747,6 +821,7 @@
     els.toggleAutoHuntBtn.disabled = true;
     try {
       const nextEnable = !state.autoHuntRunning;
+    if (nextEnable && state.robotMode==="ESP32_HTTP" && !["backend_ai","esp32"].includes(state.videoSource)) return setToast(i18n().t("needRoverView"),true);
       const engine = els.aiEngineSelect.value;
       const prompt = (els.aiPromptInput.value || '').trim();
       const res = await fetch(`${state.aiBase}/api/auto-hunt`, {
@@ -797,7 +872,7 @@
         state.worldYaw += 2.2;
       }
 
-      if (state.simTick % 12 === 0 && state.videoSource !== 'backend_ai') {
+      if (state.simTick % 12 === 0 && state.videoSource === 'mock') {
         els.hudSonarVal.textContent = `${Math.round(state.sonarCm)} cm`;
       }
 
@@ -912,74 +987,21 @@
     requestAnimationFrame(drawFrame);
   }
 
-  function captureCompressedJpeg320x240() {
-    const offCanvas = document.createElement('canvas');
-    offCanvas.width = 320;
-    offCanvas.height = 240;
-    const ctx = offCanvas.getContext('2d');
-
-    let drawn = false;
-    try {
-      if (state.videoSource === 'webcam' && !els.webcamVideo.hidden && els.webcamVideo.videoWidth) {
-        ctx.drawImage(els.webcamVideo, 0, 0, 320, 240);
-        drawn = true;
-      } else if (
-        state.videoSource === 'backend_ai' &&
-        els.aiStreamImg &&
-        !els.aiStreamImg.hidden &&
-        els.aiStreamImg.naturalWidth
-      ) {
-        ctx.drawImage(els.aiStreamImg, 0, 0, 320, 240);
-        offCanvas.toDataURL('image/jpeg', 0.7);
-        drawn = true;
-      } else if (
-        state.videoSource === 'esp32' &&
-        !els.espStreamImg.hidden &&
-        els.espStreamImg.naturalWidth
-      ) {
-        ctx.drawImage(els.espStreamImg, 0, 0, 320, 240);
-        offCanvas.toDataURL('image/jpeg', 0.7);
-        drawn = true;
-      }
-    } catch {
-      drawn = false;
-    }
-
-    if (!drawn) {
-      ctx.drawImage(els.mockCanvas, 0, 0, 320, 240);
-    }
-
-    let quality = 0.74;
-    let dataUrl = offCanvas.toDataURL('image/jpeg', quality);
-    while (new TextEncoder().encode(dataUrl).byteLength > 145 * 1024 && quality > 0.3) {
-      quality -= 0.12;
-      dataUrl = offCanvas.toDataURL('image/jpeg', quality);
-    }
-    return dataUrl;
-  }
-
   async function getWriteHeadersOrWarn() {
-    const secret = (els.secretInput.value || '').trim();
-    if (secret) {
-      try {
-        localStorage.setItem('ecorover_secret', secret);
-      } catch {}
-    }
-
     const authApi = window.ECOROVER_AUTH;
     const hasGoogleJwt =
       authApi &&
       authApi.hasRole('operator') &&
       (await authApi.getIdToken(false));
 
-    if (!secret && !hasGoogleJwt) {
+    if (!hasGoogleJwt) {
       setToast(i18n().t('msgNeedSecret'), true);
-      els.secretInput.focus();
+
       return null;
     }
 
     const headers = { 'Content-Type': 'application/json' };
-    if (secret) headers['x-ecorover-secret'] = secret;
+
     if (hasGoogleJwt) headers.Authorization = `Bearer ${hasGoogleJwt}`;
     return headers;
   }
@@ -1046,62 +1068,6 @@
     }
   }
 
-  async function captureAndSendLog() {
-    const headers = await getWriteHeadersOrWarn();
-    if (!headers) return;
-
-    els.captureLogBtn.disabled = true;
-    try {
-      const imageBase64 = captureCompressedJpeg320x240();
-      const byteSize = new TextEncoder().encode(imageBase64).byteLength;
-      const kbStr = (byteSize / 1024).toFixed(1);
-      const wasteType = els.wasteTypeSelect.value || 'plastic_bottle';
-
-      els.capturePreviewBox.innerHTML = `
-        <img src="${imageBase64}" alt="Snapshot 320x240" class="capture-thumb" />
-        <div class="capture-meta">
-          <strong>320×240 JPEG</strong>
-          <span>Size: ${kbStr} KB (&lt;150KB)</span>
-          <span>Source: ${state.videoSource.toUpperCase()}</span>
-        </div>
-      `;
-
-      const res = await fetch(`${state.apiBase}/api/logs`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          session_id: state.sessionId || undefined,
-          waste_type: wasteType,
-          confidence: 0.96,
-          source: state.videoSource,
-          image_base64: imageBase64
-        })
-      });
-
-      const data = await res.json();
-      if (!res.ok || !data.ok) {
-        throw new Error(data.error || `HTTP ${res.status}`);
-      }
-
-      if (data.session) {
-        state.sessionId = data.session.session_id;
-        state.sessionTitle = data.session.title;
-        state.stats = {
-          items: Number(data.session.total_items || 0),
-          plastic: Number(data.session.total_plastic_grams || 0),
-          co2: Number(data.session.total_co2_grams || 0)
-        };
-        renderSessionBadge();
-        renderStats();
-      }
-      setToast(`${i18n().t('msgLogSaved')} (${kbStr} KB)`);
-    } catch (err) {
-      setToast(err.message, true);
-    } finally {
-      els.captureLogBtn.disabled = false;
-    }
-  }
-
   async function resetDemoData() {
     const headers = await getWriteHeadersOrWarn();
     if (!headers) return;
@@ -1137,8 +1103,16 @@
       });
     });
 
-    els.connectEspBtn.addEventListener('click', () => {
-      switchVideoSource('esp32');
+    els.connectEspBtn.addEventListener('click', async () => {
+      try {
+        const res=await fetch(state.aiBase + '/api/robot/connect',{method:'POST',
+          headers:{'Content-Type':'application/json'},body:JSON.stringify({esp32_ip:els.espIpInput.value || null})});
+        const data=await res.json();
+        if (!data.ok) throw Error(data.detail || 'Connection failed');
+        state.espIp=data.robot.esp32_ip;
+        state.espConnected=data.robot.connected;
+        if (state.espConnected) switchVideoSource('esp32');
+      } catch (err) { setToast(err.message,true); }
     });
 
     document.querySelectorAll('.key-btn[data-cmd]').forEach((btn) => {
@@ -1237,18 +1211,8 @@
       });
     }
 
-    els.toggleSecretBtn.addEventListener('click', () => {
-      els.secretInput.type = els.secretInput.type === 'password' ? 'text' : 'password';
-    });
-
-    els.secretInput.addEventListener('change', () => {
-      try {
-        localStorage.setItem('ecorover_secret', els.secretInput.value.trim());
-      } catch {}
-    });
-
     els.newSessionBtn.addEventListener('click', createNewSession);
-    els.captureLogBtn.addEventListener('click', captureAndSendLog);
+
     els.resetDemoBtn.addEventListener('click', resetDemoData);
 
     window.addEventListener('ecorover:langchange', () => {
@@ -1264,18 +1228,18 @@
   document.addEventListener('DOMContentLoaded', () => {
     cacheElements();
     try {
-      const savedSecret = localStorage.getItem('ecorover_secret');
-      if (savedSecret) els.secretInput.value = savedSecret;
+      localStorage.removeItem('ecorover_secret');
     } catch {}
     bindEvents();
     updateGoogleAuthBanner();
     startMockSimulation();
-    appendUartLog('S', 'Watchdog Ready 500ms');
+    appendUartLog('—', 'SIMULATOR');
     resolveApiEndpoint();
     connectBackendAiWebSocket();
     setInterval(() => {
-      if (state.er2CooldownUntil > Date.now() / 1000) {
-        renderEr2CooldownBadge();
+      const nowSec = Date.now() / 1000;
+      if (state.er2CooldownUntil > nowSec || state.er2NextSlotUntil > nowSec) {
+        renderEr2CooldownBadge(state.lastQuota, state.lastFsm);
       }
     }, 1000);
   });

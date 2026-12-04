@@ -38,8 +38,13 @@
       if (pill && text) {
         pill.className = 'status-pill';
         const isLocal = base.includes('localhost') || base.includes('127.0.0.1');
+        const isStaging = base.includes('staging');
         text.removeAttribute('data-i18n');
-        text.textContent = isLocal ? i18n().t('apiOnlineLocal') : i18n().t('apiOnlineCloud');
+        text.textContent = isLocal
+          ? i18n().t('apiOnlineLocal')
+          : isStaging
+            ? i18n().t('apiOnlineStaging')
+            : i18n().t('apiOnlineCloud');
       }
 
       if (data && data.summary) {

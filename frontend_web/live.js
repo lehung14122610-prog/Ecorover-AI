@@ -67,9 +67,12 @@
   async function resolveApiBase() {
     const isLocal =
       window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-    const candidates = isLocal
-      ? [cfg.LOCAL_WORKER_URL || 'http://localhost:8787', cfg.WORKER_URL].filter(Boolean)
-      : [cfg.WORKER_URL, cfg.LOCAL_WORKER_URL].filter(Boolean);
+    const candidates =
+      cfg.PREFER_CONFIGURED_WORKER && cfg.WORKER_URL
+        ? [cfg.WORKER_URL]
+        : isLocal
+          ? [cfg.LOCAL_WORKER_URL || 'http://localhost:8787', cfg.WORKER_URL].filter(Boolean)
+          : [cfg.WORKER_URL, cfg.LOCAL_WORKER_URL].filter(Boolean);
 
     for (const base of candidates) {
       try {
@@ -192,13 +195,13 @@
 
     els.evidenceGrid.innerHTML = list
       .map((item, idx) => {
-        const label = getCategoryLabel(item.waste_type);
+        const label = (item.source === "SIMULATOR" ? "SIMULATOR · " : "") + getCategoryLabel(item.waste_type);
         const timeStr = item.created_at
           ? new Date(item.created_at).toLocaleTimeString(isEn ? 'en-US' : 'vi-VN')
           : '--:--';
         const confPct = Math.round(Number(item.confidence || 0.95) * 100);
         const imgSrc =
-          item.image_base64 && item.image_base64.startsWith('data:image/')
+          typeof item.image_base64 === 'string' && /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(item.image_base64)
             ? item.image_base64
             : './favicon.svg';
         const noteHtml = item.note
@@ -234,6 +237,7 @@
 
   // Dự phòng: Gọi GET /api/live từ Cloudflare Worker
   async function fetchLiveFromWorker() {
+    showLocalQueue();
     try {
       const res = await fetch(`${liveState.apiBase}/api/live`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -241,9 +245,20 @@
       if (data && data.ok) {
         liveState.summary = data.summary || liveState.summary;
         liveState.logs = Array.isArray(data.recent_logs) ? data.recent_logs.slice(0, 20) : [];
+        updateConnBadge('fallback');
         renderAll();
       }
-    } catch {}
+    } catch { updateConnBadge('init'); }
+  }
+
+  async function showLocalQueue() {
+    if (!['localhost','127.0.0.1'].includes(location.hostname)) return;
+    document.getElementById('localQueueRow').hidden=false;
+    const output=document.getElementById('localQueueValue');
+    try {
+      const res=await fetch((cfg.BACKEND_AI_URL || 'http://127.0.0.1:8000')+'/api/status',{signal:AbortSignal.timeout(1500)});
+      output.textContent=String((await res.json()).sync_queue ?? '—');
+    } catch { output.textContent='—'; }
   }
 
   function activateRestFallback() {
@@ -251,85 +266,6 @@
     updateConnBadge('fallback');
     fetchLiveFromWorker();
     liveState.fallbackTimer = setInterval(fetchLiveFromWorker, 4000);
-  }
-
-  // Chính: Nghe Realtime qua Firebase JS SDK v13 (onValue)
-  async function startFirebaseV13Realtime() {
-    if (window.location.protocol === 'file:' || !cfg.FIREBASE_CONFIG) {
-      activateRestFallback();
-      return;
-    }
-
-    let gotFirstSnapshot = false;
-    const fallbackWatchdog = setTimeout(() => {
-      if (!gotFirstSnapshot) {
-        activateRestFallback();
-      }
-    }, 4500);
-
-    try {
-      const [{ initializeApp, getApps }, { getDatabase, ref, query, orderByKey, limitToLast, onValue }] =
-        await Promise.all([
-          import('https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js'),
-          import('https://www.gstatic.com/firebasejs/13.4.0/firebase-database.js')
-        ]);
-
-      const apps = getApps();
-      const app = apps.length ? apps[0] : initializeApp(cfg.FIREBASE_CONFIG);
-      const db = getDatabase(app);
-
-      const summaryRef = ref(db, 'live_summary');
-      const logsQuery = query(ref(db, 'collection_logs'), orderByKey(), limitToLast(20));
-
-      onValue(
-        summaryRef,
-        (snapshot) => {
-          gotFirstSnapshot = true;
-          clearTimeout(fallbackWatchdog);
-          if (liveState.fallbackTimer) {
-            clearInterval(liveState.fallbackTimer);
-            liveState.fallbackTimer = null;
-          }
-          updateConnBadge('rtdb');
-          const val = snapshot.val();
-          liveState.summary = val || {
-            active_session_id: null,
-            active_session_name: null,
-            total_items: 0,
-            total_plastic_grams: 0,
-            total_co2_grams: 0,
-            by_type: {}
-          };
-          renderAll();
-        },
-        () => {
-          activateRestFallback();
-        }
-      );
-
-      onValue(
-        logsQuery,
-        (snapshot) => {
-          gotFirstSnapshot = true;
-          const val = snapshot.val();
-          if (!val) {
-            liveState.logs = [];
-          } else {
-            liveState.logs = Object.values(val)
-              .filter((x) => x && typeof x === 'object')
-              .sort((a, b) => Number(b.timestamp_ms || 0) - Number(a.timestamp_ms || 0))
-              .slice(0, 20);
-          }
-          renderAll();
-        },
-        () => {
-          activateRestFallback();
-        }
-      );
-    } catch {
-      clearTimeout(fallbackWatchdog);
-      activateRestFallback();
-    }
   }
 
   // Tạo Mã QR trực tiếp trên trình duyệt
@@ -393,6 +329,6 @@
     bindEvents();
     renderAll();
     await resolveApiBase();
-    startFirebaseV13Realtime();
+    activateRestFallback();
   });
 })();

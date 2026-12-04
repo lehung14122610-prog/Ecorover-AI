@@ -8,7 +8,10 @@
  */
 window.ECOROVER_CONFIG = {
   WORKER_URL: 'https://ecorover-ai-api.lehung14122610.workers.dev',
+  STAGING_WORKER_URL: 'https://ecorover-ai-api-staging.lehung14122610.workers.dev',
   LOCAL_WORKER_URL: 'http://localhost:8787',
+  PREFER_CONFIGURED_WORKER: false,
+  ENVIRONMENT: 'production',
   BACKEND_AI_URL: 'http://127.0.0.1:8000',
   BACKEND_AI_WS: 'ws://127.0.0.1:8000/ws/telemetry',
   FIREBASE_CONFIG: {
@@ -26,3 +29,14 @@ window.ECOROVER_CONFIG = {
     CO2_GRAMS_PER_BOTTLE: 27
   }
 };
+(function () {
+  try {
+    const isLocal = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
+    const envParam = new URLSearchParams(location.search).get('env');
+    if (isLocal && envParam === 'staging' && window.ECOROVER_CONFIG.STAGING_WORKER_URL) {
+      window.ECOROVER_CONFIG.WORKER_URL = window.ECOROVER_CONFIG.STAGING_WORKER_URL;
+      window.ECOROVER_CONFIG.PREFER_CONFIGURED_WORKER = true;
+      window.ECOROVER_CONFIG.ENVIRONMENT = 'staging';
+    }
+  } catch {}
+})();

@@ -1,9 +1,4 @@
-"""
-EcoRover AI — Máy chủ FastAPI Backend AI (Cổng 8000) — Mặc định HYBRID
-- Chạy nền liên tục YOLOv8n + ArUco ID=0 để vẽ khung bám XANH LÁ mượt + khung mờ các vật thể phụ.
-- Chạy song song chọn lọc Gemini ER-2 (vẽ khung CYAN) kèm cơ chế hồi chiêu 25s khi dính 429.
-- Nếu YOLO lỗi nạp model/DLL thì hiện cảnh báo đỏ rõ ràng ngay trên HUD `/video_feed` và `/api/status`.
-"""
+"""Local FastAPI cockpit, camera safety monitoring and YOLO26s / Worker ER-2 orchestration."""
 from __future__ import annotations
 
 import asyncio
@@ -17,10 +12,12 @@ import time
 from typing import Any
 
 import cv2
+import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 import numpy as np
 from pydantic import BaseModel
 
@@ -31,6 +28,7 @@ from autonomous_fsm import AutonomousFSM, FSMPhase
 from cloud_sync import CloudSyncClient
 from gemini_er2 import GeminiER2Engine
 from generate_aruco import generate_aruco_marker_png
+from robot_config import rover_ip, video_source as configured_video
 from robot_client import RobotClient
 from vision_local import LocalVisionEngine, box_iou_1000, detect_aruco_zone
 
@@ -42,21 +40,21 @@ class CameraStream:
         self.raw_source = str(source).strip()
         self.cap: cv2.VideoCapture | None = None
         self.using_synthetic: bool = False
+        self.received_at = 0.0
         self.lock = threading.Lock()
         self.latest_frame: np.ndarray | None = None
         self.running = False
         self._thread: threading.Thread | None = None
         self._tick = 0
-        self._aruco_patch: np.ndarray | None = None
+        self._aruco_patches = {}
 
-    def _prepare_aruco_patch(self) -> np.ndarray:
-        if self._aruco_patch is None:
-            aruco_file = BASE_DIR / "assets" / "aruco_zone_id0.png"
-            if not aruco_file.exists():
-                generate_aruco_marker_png(aruco_file)
-            img = cv2.imread(str(aruco_file))
-            self._aruco_patch = cv2.resize(img, (120, 120), interpolation=cv2.INTER_AREA)
-        return self._aruco_patch
+    def _prepare_aruco_patch(self,marker_id=0):
+        if marker_id not in self._aruco_patches:
+            path = BASE_DIR / "assets" / f"aruco_zone_id{marker_id}.png"
+            if not path.exists():
+                generate_aruco_marker_png(path,marker_id=marker_id)
+            self._aruco_patches[marker_id] = cv2.resize(cv2.imread(str(path)),(120,120))
+        return self._aruco_patches[marker_id]
 
     def generate_synthetic_frame(self, cam_angle: int = 90, show_aruco: bool = False) -> np.ndarray:
         """Tạo frame mô phỏng 640x480 mượt khi máy tính không cắm webcam hoặc camera bận."""
@@ -74,7 +72,7 @@ class CameraStream:
             cv2.line(frame, (x_top, 210), (x_bot, h), (65, 90, 30), 1)
 
         if show_aruco:
-            patch = self._prepare_aruco_patch()
+            patch = self._prepare_aruco_patch(fsm_controller.target_zone_id or 0)
             ax = max(20, min(w - 140, w // 2 - 60 + int(math.sin(self._tick * 0.05) * 25) + pan_px // 2))
             ay = 225
             frame[ay : ay + 120, ax : ax + 120] = patch
@@ -116,7 +114,10 @@ class CameraStream:
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
                 return cap
             cap.release()
-        cap = cv2.VideoCapture(src)
+        if isinstance(src,str) and src.startswith("http://"):
+            cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG, [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 2500, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 1200])
+        else:
+            cap = cv2.VideoCapture(src)
         if cap.isOpened():
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
@@ -140,28 +141,30 @@ class CameraStream:
                     frame = cv2.resize(frame, (640, 480), interpolation=cv2.INTER_AREA)
                 with self.lock:
                     self.latest_frame = frame
+                    self.received_at = time.monotonic()
             else:
                 fail_streak += 1
-                if fail_streak >= 8:
+                if fail_streak >= 1:
                     self.using_synthetic = True
                 time.sleep(0.05)
             time.sleep(0.025)
+        cap.release()
 
-    def get_frame(self, cam_angle: int = 90, show_aruco: bool = False) -> np.ndarray:
+    def fresh(self):
+        return not self.using_synthetic and self.latest_frame is not None and time.monotonic()-self.received_at < 0.75
+
+    def get_frame(self, cam_angle: int = 90, show_aruco: bool = False, physical: bool = False) -> np.ndarray:
         with self.lock:
-            if not self.using_synthetic and self.latest_frame is not None:
+            if self.fresh():
                 return self.latest_frame.copy()
+        if physical:
+            raise RuntimeError("Camera unavailable or stale")
         self.using_synthetic = True
         return self.generate_synthetic_frame(cam_angle=cam_angle, show_aruco=show_aruco)
 
     def stop(self) -> None:
         self.running = False
-        if self.cap is not None:
-            try:
-                self.cap.release()
-            except Exception:
-                pass
-            self.cap = None
+        # The capture thread owns the OpenCV handle, including release.
 
 
 def draw_hud_overlay(
@@ -317,7 +320,7 @@ def draw_hud_overlay(
             cv2.rectangle(canvas, p1, p2, gold, 2)
             cv2.putText(
                 canvas,
-                f"[ARUCO ID:0] -> {aruco_det.get('suggested_action', 'F')}",
+                f"[ARUCO ID:{aruco_det.get('marker_id')}] -> {aruco_det.get('suggested_action', 'F')}",
                 (p1[0], max(46, p1[1] - 6)),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.44,
@@ -333,15 +336,24 @@ def draw_hud_overlay(
     cv2.addWeighted(overlay, 0.80, canvas, 0.20, 0, canvas)
 
     cd_429 = gemini.get_er2_cooldown_remaining()
-    if cd_429 > 0:
+    slot_wait = gemini.get_next_slot_remaining()
+    if gemini.is_mission_exhausted():
+        er2_txt = f"ER2:LIMIT({gemini.calls_used}/{gemini.max_calls})"
+    elif gemini.is_rpd_exhausted():
+        er2_txt = f"ER2:RPD({gemini.project_rpd_used}/{gemini.project_rpd_limit})"
+    elif cd_429 > 0:
         er2_txt = f"ER2:COOLDOWN {cd_429:.0f}s"
+    elif slot_wait > 0:
+        er2_txt = f"ER2:WAIT {slot_wait:.0f}s"
     elif fsm.active_engine == "HYBRID" and fsm.is_er2_periodic_in_flight():
         er2_txt = "ER2:SCANNING..."
     elif fsm.active_engine == "HYBRID" and (fsm.running or (time.time() - _last_mjpeg_ts) <= 3.5):
         next_in = fsm.get_hybrid_er2_next_in_sec()
-        er2_txt = f"ER2:{fsm.hybrid_er2_interval_sec:.0f}s(next {next_in:.0f}s)"
+        eff_int = fsm.get_effective_er2_interval_sec()
+        er2_txt = f"ER2:{eff_int:.1f}s(next {next_in:.0f}s)" if eff_int != fsm.hybrid_er2_interval_sec else f"ER2:{fsm.hybrid_er2_interval_sec:.0f}s(next {next_in:.0f}s)"
     else:
-        er2_txt = f"ER2:READY({gemini.calls_used}/{gemini.max_calls})"
+        used_lbl = gemini.calls_used if gemini.known else "-"
+        er2_txt = f"ER2:READY({used_lbl}/{gemini.max_calls})"
     dev_short = "iGPU" if vision.device != "cpu" else "CPU"
     yolo_txt = (
         f"OV-{dev_short}:{vision.yolo_fps:.0f}fps"
@@ -402,11 +414,13 @@ class TelemetryHub:
 
 
 # Khởi tạo các thành phần lõi (mặc định HYBRID)
-camera_stream = CameraStream(os.getenv("VIDEO_SOURCE", "0"))
 robot_client = RobotClient()
+camera_stream = CameraStream(configured_video(robot_client.mode, robot_client.esp32_ip))
+robot_client.camera_ready = lambda: camera_stream.fresh()
+_connection_lock = asyncio.Lock()
 gemini_engine = GeminiER2Engine()
 local_vision = LocalVisionEngine()
-cloud_sync = CloudSyncClient()
+cloud_sync = CloudSyncClient(worker=gemini_engine.worker)
 ws_hub = TelemetryHub()
 
 _bg_vision_stop = threading.Event()
@@ -417,13 +431,13 @@ _last_mjpeg_ts: float = 0.0
 
 def get_current_raw_frame() -> np.ndarray:
     want_aruco = fsm_controller.phase in (FSMPhase.PAN_FIND_ZONE, FSMPhase.RETURN_AND_DROP)
-    return camera_stream.get_frame(cam_angle=robot_client.cam_angle, show_aruco=want_aruco)
+    return camera_stream.get_frame(cam_angle=robot_client.cam_angle, show_aruco=want_aruco, physical=robot_client.mode=="ESP32_HTTP")
 
 
 def _background_offline_vision_loop() -> None:
     """
     Luồng Offline YOLO + ArUco chạy nền liên tục:
-    - Khởi động nạp thật `yolov8n.pt` ngay khi bật server để biết rõ `yolo_status` = READY hay ERROR.
+    - Khởi động nạp model của nhóm `best.pt` ngay khi bật server để biết rõ `yolo_status` = READY hay ERROR.
     - Cập nhật khung bám màu xanh lá mượt cho cả `/video_feed` lẫn `/ws/telemetry` ngay cả khi chưa bật Auto-Hunt.
     """
     local_vision.warmup()
@@ -432,7 +446,7 @@ def _background_offline_vision_loop() -> None:
             if fsm_controller.active_engine in ("HYBRID", "OFFLINE_YOLO") and not fsm_controller.running:
                 raw = get_current_raw_frame()
                 yolo_det = local_vision.detect_trash_yolo(raw)
-                aruco_det = detect_aruco_zone(raw, target_id=0)
+                aruco_det = detect_aruco_zone(raw, target_id=fsm_controller.target_zone_id or 0)
                 fsm_controller.update_continuous_offline_vision(yolo_det, aruco_det)
         except Exception:
             pass
@@ -451,10 +465,12 @@ def build_status_payload() -> dict[str, Any]:
         "yolo_error": vis_health["yolo_error"],
         "raw_top": vis_health["raw_top"],
         "robot": robot_client.get_state(),
+        "sync_queue": cloud_sync.queue_depth,
+        "worker_url": gemini_engine.worker.url or None,
         "fsm": fsm_controller.get_state(),
         "ai_quota": gemini_engine.get_quota_state(),
         "camera": {
-            "source": camera_stream.raw_source,
+            "source": camera_stream.raw_source, "fresh": camera_stream.fresh(),
             "using_synthetic": camera_stream.using_synthetic,
         },
         "local_vision": vis_health,
@@ -487,29 +503,62 @@ async def _hybrid_preview_er2_scheduler() -> None:
     try:
         while True:
             await asyncio.sleep(0.5)
+            if fsm_controller.maybe_recover_hybrid():
+                await broadcast_current_status()
             if (
                 fsm_controller.active_engine == "HYBRID"
                 and not fsm_controller.running
                 and (time.time() - _last_mjpeg_ts) <= 3.0
                 and local_vision.yolo_status == "READY"
             ):
+                if robot_client.mode == "ESP32_HTTP" and not camera_stream.fresh():
+                    continue
                 raw = get_current_raw_frame()
                 fsm_controller.maybe_trigger_periodic_er2(raw, active_det=fsm_controller.yolo_detection)
     except asyncio.CancelledError:
         pass
 
 
+async def monitor_robot():
+    while True:
+        await asyncio.sleep(.15)
+        if robot_client.mode != "ESP32_HTTP" or not robot_client.connected or robot_client.latched:
+            continue
+        for cmd in ("Q","T","H"):
+            entry = await robot_client.send_command(cmd)
+            if not entry["ok"] or (cmd == "T" and robot_client.line != "00000"):
+                await fsm_controller.emergency_stop()
+                break
+
+
+async def monitor_camera():
+    # Camera STOP must not queue behind the UART poll for an active servo sequence.
+    while True:
+        await asyncio.sleep(.08)
+        if robot_client.mode=="ESP32_HTTP" and robot_client.connected and not robot_client.latched and not camera_stream.fresh():
+            await fsm_controller.emergency_stop()
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global _bg_vision_thread, _hybrid_preview_task
-    generate_aruco_marker_png()
-    await gemini_engine.sync_quota_from_worker()
+    if not (BASE_DIR / "assets" / "aruco_zone_id0.png").exists():
+        generate_aruco_marker_png()
+    quota_task=asyncio.create_task(gemini_engine.sync_quota_from_worker())
     camera_stream.start()
     _bg_vision_stop.clear()
     _bg_vision_thread = threading.Thread(target=_background_offline_vision_loop, daemon=True)
     _bg_vision_thread.start()
     _hybrid_preview_task = asyncio.create_task(_hybrid_preview_er2_scheduler())
+    delivery = asyncio.create_task(cloud_sync.run())
+    camera_guard = asyncio.create_task(monitor_camera())
+    monitor = asyncio.create_task(monitor_robot())
     yield
+    delivery.cancel()
+    monitor.cancel()
+    camera_guard.cancel()
+    quota_task.cancel()
+    await asyncio.gather(monitor, delivery, camera_guard, quota_task, return_exceptions=True)
     if _hybrid_preview_task and not _hybrid_preview_task.done():
         _hybrid_preview_task.cancel()
         try:
@@ -529,11 +578,38 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["http://localhost:5500", "http://127.0.0.1:5500"],
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+LOCAL_UI = {"http://localhost:5500", "http://127.0.0.1:5500"}
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost","127.0.0.1","testserver"])
+
+@app.middleware("http")
+async def local_cockpit(request, call_next):
+    origin=request.headers.get("origin")
+    if origin and origin not in LOCAL_UI:
+        return JSONResponse({"ok":False},status_code=403)
+    return await call_next(request)
+
+
+@app.post("/api/member-session")
+async def member_session(request: Request):
+    if request.headers.get("origin") not in LOCAL_UI:
+        raise HTTPException(403,"Local cockpit required")
+    bearer=request.headers.get("Authorization","")
+    gemini_engine.worker.token=bearer[7:] if bearer.startswith("Bearer ") else None
+    if gemini_engine.worker.token:
+        await gemini_engine.sync_quota_from_worker()
+        fsm_controller.maybe_recover_hybrid()
+    else:
+        gemini_engine.known=False
+        fsm_controller.active_engine="OFFLINE_YOLO"
+    await broadcast_current_status()
+    return {"ok":True,"cloud_ready":gemini_engine.known}
 
 
 class CmdRequest(BaseModel):
@@ -583,22 +659,73 @@ async def api_clear_ai_events() -> dict[str, Any]:
     return {"ok": True, "ai_events": fsm_controller.get_ai_events(50)}
 
 
+class ConnectRequest(BaseModel):
+    esp32_ip: str | None = None
+
+
+@app.post("/api/robot/connect")
+async def connect_robot(req: ConnectRequest):
+    global camera_stream
+    if _connection_lock.locked():
+        raise HTTPException(409,"Connection check already running")
+    async with _connection_lock:
+        if robot_client.mode == "SIMULATOR":
+            if req.esp32_ip:
+                raise HTTPException(409,"Set ROBOT_MODE=ESP32_HTTP to connect hardware")
+            robot_client.latched = False
+            return {"ok":True, "robot":robot_client.get_state()}
+        try:
+            ip = rover_ip(req.esp32_ip or robot_client.esp32_ip)
+            was_connected = robot_client.connected
+            connect_generation = robot_client.generation+1
+            previous = await fsm_controller.emergency_stop()
+            if was_connected and not previous["ok"]:
+                raise ValueError("Previous rover STOP unconfirmed")
+            robot_client.esp32_ip = ip
+            source = configured_video(robot_client.mode,ip)
+            if camera_stream.raw_source != source or not camera_stream.fresh():
+                camera_stream.stop()
+                camera_stream = CameraStream(source)
+                camera_stream.start()
+                for _ in range(40):
+                    if camera_stream.fresh(): break
+                    await asyncio.sleep(.075)
+            if not camera_stream.fresh():
+                raise ValueError("Waiting for live ESP32 camera")
+            if robot_client.generation != connect_generation:
+                raise ValueError("Reconnect superseded by STOP")
+            entry = await robot_client.connect()
+            if not entry["ok"] or not robot_client.sensors_ok():
+                await robot_client.emergency_stop()
+                raise ValueError("STOP or sensor check failed")
+            return {"ok":True,"robot":robot_client.get_state()}
+        except (ValueError, OSError, httpx.HTTPError) as exc:
+            raise HTTPException(503, "Rover connection failed") from exc
+
+
 @app.post("/api/cmd")
 async def api_send_cmd(req: CmdRequest) -> dict[str, Any]:
-    if req.mode:
-        robot_client.set_mode(req.mode, req.esp32_ip)
+    if _connection_lock.locked() and req.cmd.strip().upper() != "S":
+        raise HTTPException(409,"Reconnect in progress")
+    if req.mode and req.mode != robot_client.mode:
+        raise HTTPException(409, "Use configured ROBOT_MODE")
+    if fsm_controller.running and req.cmd.upper() != "S":
+        raise HTTPException(409,"Autonomy owns motion commands")
+    if req.cmd.upper()=="S":
+        stopped=await fsm_controller.emergency_stop()
+        return {"ok":stopped["ok"],"entry":robot_client.history[0],"robot":robot_client.get_state()}
     try:
         entry = await robot_client.send_command(req.cmd)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     await broadcast_current_status()
-    return {"ok": True, "entry": entry, "robot": robot_client.get_state()}
+    return {"ok": entry["ok"], "entry": entry, "robot": robot_client.get_state()}
 
 
 @app.post("/api/engine")
 async def api_set_engine(req: EngineRequest) -> dict[str, Any]:
     if req.reset_quota:
-        gemini_engine.reset_quota()
+        raise HTTPException(status_code=403, detail="Worker owns the session quota")
     try:
         res = fsm_controller.set_engine(req.engine)
     except ValueError as exc:
@@ -668,6 +795,11 @@ async def api_auto_hunt(req: AutoHuntRequest) -> dict[str, Any]:
         fsm_controller.set_prompt(req.prompt)
 
     if req.enable:
+        if _connection_lock.locked():
+            raise HTTPException(409,"Reconnect in progress")
+        if robot_client.mode == "ESP32_HTTP" and (robot_client.get_state()["safety_blocked"] or local_vision.yolo_status != "READY"):
+            raise HTTPException(409,"Robot, camera, sensors and trained model must be ready")
+        if robot_client.mode == "SIMULATOR": robot_client.latched = False
         state = await fsm_controller.start(
             frame_provider=get_current_raw_frame,
             continuous=req.continuous,
@@ -692,7 +824,14 @@ async def api_test_single_frame(req: SingleFrameTestRequest | None = None) -> di
     req = req or SingleFrameTestRequest()
     chosen_engine = (req.engine or fsm_controller.active_engine).strip().upper()
     prompt_text = req.prompt if req.prompt is not None else fsm_controller.user_prompt
-    frame = get_current_raw_frame()
+    if fsm_controller.running:
+        raise HTTPException(409,"Stop autonomy before a manual frame test")
+    try:
+        frame = get_current_raw_frame()
+    except RuntimeError as exc:
+        raise HTTPException(503,"Camera unavailable") from exc
+    if fsm_controller.should_skip_periodic_er2():
+        chosen_engine="OFFLINE_YOLO"
 
     live_notice = None
     if chosen_engine == "ER2_LIVE":
@@ -702,24 +841,29 @@ async def api_test_single_frame(req: SingleFrameTestRequest | None = None) -> di
             chosen_engine = "HYBRID"
 
     if req.task_mode == "zone":
-        detection = detect_aruco_zone(frame, target_id=0)
+        detection = detect_aruco_zone(frame, target_id=fsm_controller.target_zone_id or 0)
         fsm_controller.aruco_detection = detection
     elif chosen_engine == "OFFLINE_YOLO":
         detection = await asyncio.to_thread(local_vision.detect_trash_yolo, frame)
         fsm_controller.yolo_detection = detection
-        aruco_check = detect_aruco_zone(frame, target_id=0)
+        aruco_check = detect_aruco_zone(frame, target_id=fsm_controller.target_zone_id or 0)
         fsm_controller.aruco_detection = aruco_check
         if not detection.get("found") and aruco_check.get("found"):
             detection = aruco_check
     elif chosen_engine == "HYBRID":
         # Chạy song song cả Offline YOLO (khung xanh lá) lẫn Online ER-2 (khung cyan, nếu không hồi chiêu 429)
         yolo_det = await asyncio.to_thread(local_vision.detect_trash_yolo, frame)
-        aruco_det = detect_aruco_zone(frame, target_id=0)
+        aruco_det = detect_aruco_zone(frame, target_id=fsm_controller.target_zone_id or 0)
         fsm_controller.yolo_detection = yolo_det
         fsm_controller.aruco_detection = aruco_det
 
         er2_det = None
-        if gemini_engine.is_configured() and gemini_engine.get_er2_cooldown_remaining() <= 0:
+        if (
+            gemini_engine.is_configured()
+            and gemini_engine.get_quota_wait_remaining() <= 0
+            and not gemini_engine.is_mission_exhausted()
+            and not gemini_engine.is_rpd_exhausted()
+        ):
             fsm_controller.record_ai_event("ER2", "▶ Soi thử 1 khung hình (HYBRID — gọi Gemini ER-2)...", "warn")
             er2_det = await gemini_engine.analyze_snapshot(
                 frame_bgr=frame,
@@ -803,7 +947,11 @@ def _mjpeg_generator():
     global _last_mjpeg_ts
     while True:
         _last_mjpeg_ts = time.time()
-        raw = get_current_raw_frame()
+        try:
+            raw = get_current_raw_frame()
+        except RuntimeError:
+            time.sleep(.1)
+            continue
         hud = draw_hud_overlay(raw, fsm_controller, robot_client, gemini_engine, local_vision)
         ok, encoded = cv2.imencode(".jpg", hud, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
         if ok:
@@ -829,6 +977,9 @@ async def video_feed() -> StreamingResponse:
 
 @app.websocket("/ws/telemetry")
 async def ws_telemetry(websocket: WebSocket) -> None:
+    if websocket.headers.get("origin") not in (None,"http://localhost:5500","http://127.0.0.1:5500"):
+        await websocket.close(code=1008)
+        return
     await ws_hub.connect(websocket)
     try:
         await websocket.send_json(build_status_payload())
@@ -839,7 +990,7 @@ async def ws_telemetry(websocket: WebSocket) -> None:
                 if msg_type == "estop":
                     await fsm_controller.emergency_stop()
                 elif msg_type == "cmd" and msg.get("cmd"):
-                    await robot_client.send_command(str(msg["cmd"]))
+                    await api_send_cmd(CmdRequest(cmd=str(msg["cmd"])))
                 await websocket.send_json(build_status_payload())
             except asyncio.TimeoutError:
                 await websocket.send_json(build_status_payload())
@@ -854,7 +1005,7 @@ if __name__ == "__main__":
 
     uvicorn.run(
         "main:app",
-        host=os.getenv("BACKEND_HOST", "0.0.0.0"),
+        host="127.0.0.1",
         port=int(os.getenv("BACKEND_PORT", "8000")),
         reload=False,
     )
