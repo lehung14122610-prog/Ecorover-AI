@@ -40,6 +40,14 @@ test('Worker entrypoint verifies JWT, live membership, request shape, Retry-Afte
     if(url.includes('/ai_projects/')) return Response.json({enabled:true,project_id:'project-one'});
     assert.match(url,/^https:\/\/generativelanguage.googleapis.com\/v1beta\/models\//);
     assert.equal(init.headers['x-goog-api-key'],env.GEMINI_KEY_01);
+    assert.equal(init.redirect,'manual');
+    const reqBody = JSON.parse(init.body);
+    if (url.includes('gemini-robotics-er-2-preview')) {
+      assert.equal(reqBody.generationConfig.thinkingConfig.thinkingBudget, 0);
+      assert.equal(reqBody.generationConfig.maxOutputTokens, 512);
+    } else {
+      assert.match(url, /gemini-flash-latest:generateContent$/);
+    }
     hits++;
     if (holdUpstream) await holdUpstream;
     const hdrs = upstreamRetryAfter ? {'Retry-After': upstreamRetryAfter} : {};

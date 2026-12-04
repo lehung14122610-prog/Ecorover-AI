@@ -1,6 +1,6 @@
 const MODELS = {
   '/api/ai/er2-snapshot': 'gemini-robotics-er-2-preview',
-  '/api/ai/assistant': 'gemini-2.5-flash'
+  '/api/ai/assistant': 'gemini-flash-latest'
 };
 const MAX_BODY = 256 * 1024;
 const ptDay = new Intl.DateTimeFormat('en-CA', {timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit'});
@@ -225,13 +225,13 @@ export async function handleAi(request, env, path, {authenticateRequest, rtdbReq
   let outcome = 503;
   try {
     const upstream = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
+      method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(25000),
       headers: {'Content-Type': 'application/json', 'x-goog-api-key': env[member.alias]},
       body: JSON.stringify({
         contents: [{role: 'user', parts}],
         generationConfig: {
-          maxOutputTokens: 1024,
-          ...(vision ? {responseMimeType: 'application/json'} : {}),
+          maxOutputTokens: vision ? 512 : 1024,
+          ...(vision ? {responseMimeType: 'application/json', thinkingConfig: {thinkingBudget: 0}} : {}),
         },
       }),
     });

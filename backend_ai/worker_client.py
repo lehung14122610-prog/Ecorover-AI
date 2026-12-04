@@ -35,7 +35,7 @@ class WorkerClient:
         if not self.configured():
             raise ValueError("Worker credentials unavailable")
         async with httpx.AsyncClient(
-            timeout=20, transport=self.transport, follow_redirects=False
+            timeout=30, transport=self.transport, follow_redirects=False
         ) as client:
             return await client.request(
                 method,
