@@ -3,6 +3,8 @@
 #include <WebServer.h>
 #include <esp_camera.h>
 #include <esp_http_server.h>
+#include <esp_err.h>
+#include <esp_random.h>
 #if __has_include("wifi_local.h")
 #include "wifi_local.h"
 #endif
@@ -12,7 +14,7 @@
 #endif
 
 WebServer api(80);
-HardwareSerial nano(1);
+HardwareSerial &nano = Serial1;
 String epoch, ack, uartLine, networkMode;
 uint32_t seq=0, wireId=0, sentAt=0, lastPoll=0, heartbeatAt=0;
 bool pending=false, uartOverflow=false, cameraReady=false, sessionOpen=false;
@@ -99,6 +101,27 @@ esp_err_t streamFrames(httpd_req_t *r) {
     vTaskDelay(1);
   }
 }
+void reportCamera() {
+  sensor_t *sensor = esp_camera_sensor_get();
+  if (sensor) {
+    const char *model = "OTHER";
+    if (sensor->id.PID == OV2640_PID) model = "OV2640";
+    if (sensor->id.PID == OV3660_PID) model = "OV3660";
+    Serial.printf("CAMERA=%s PID=0x%04X\n", model, (unsigned)sensor->id.PID);
+  } else {
+    Serial.println("CAMERA=UNKNOWN (sensor ID unavailable)");
+  }
+
+  // Return the test buffer before starting the normal MJPEG server.
+  camera_fb_t *frame = esp_camera_fb_get();
+  if (frame) {
+    Serial.printf("FRAME=%ux%u BYTES=%u\n", (unsigned)frame->width,
+                  (unsigned)frame->height, (unsigned)frame->len);
+    esp_camera_fb_return(frame);
+  } else {
+    Serial.println("FRAME=UNAVAILABLE");
+  }
+}
 void startCamera() {
   camera_config_t c={};
   c.pin_pwdn=32; c.pin_reset=-1; c.pin_xclk=0; c.pin_sccb_sda=26; c.pin_sccb_scl=27;
@@ -110,36 +133,97 @@ void startCamera() {
   c.jpeg_quality=13; c.fb_count=psramFound()?2:1;
   c.fb_location=psramFound()?CAMERA_FB_IN_PSRAM:CAMERA_FB_IN_DRAM;
   c.grab_mode=CAMERA_GRAB_LATEST;
-  if (esp_camera_init(&c)!=ESP_OK) return;
+  esp_err_t err = esp_camera_init(&c);
+  if (err != ESP_OK) {
+    Serial.printf("CAMERA_INIT_ERROR=%s (0x%X)\n", esp_err_to_name(err), (unsigned)err);
+    return;
+  }
+  reportCamera();
   httpd_config_t config=HTTPD_DEFAULT_CONFIG();
   config.server_port=81; config.send_wait_timeout=2;
   static httpd_uri_t route={};
   route.uri="/stream"; route.method=HTTP_GET; route.handler=streamFrames;
   if (httpd_start(&streamer,&config)==ESP_OK) cameraReady=httpd_register_uri_handler(streamer,&route)==ESP_OK;
 }
-void startAP() {
-  WiFi.mode(WIFI_AP);
-#ifdef AP_PASSWORD
-  String pass=AP_PASSWORD;
-#else
-  String pass=nextEpoch()+nextEpoch();
-  Serial.println("Local pairing password: "+pass);
-#endif
-  if (pass.length()>=8 && WiFi.softAP("EcoRover",pass.c_str())) networkMode="AP";
-  else networkMode="OFFLINE";
+// Send each boot marker to USB before entering the next potentially blocking call.
+void bootLog(const char *message) {
+  Serial.println(message);
+  Serial.flush();
 }
+
+void startAP() {
+  networkMode = "OFFLINE";
+  bootLog("BEGIN WIFI_MODE_AP");
+  if (!WiFi.mode(WIFI_AP)) {
+    bootLog("FAIL WIFI_MODE_AP");
+    return;
+  }
+  bootLog("OK WIFI_MODE_AP");
+#ifdef AP_PASSWORD
+  String pass = AP_PASSWORD;
+#else
+  bootLog("BEGIN PAIRING_KEY");
+  String pass = nextEpoch() + nextEpoch();
+#endif
+  if (pass.length() < 8 || pass.length() > 63) {
+    bootLog("FAIL AP_PASSWORD_LENGTH");
+    return;
+  }
+  bootLog("BEGIN SOFT_AP");
+  if (!WiFi.softAP("EcoRover", pass.c_str())) {
+    bootLog("FAIL SOFT_AP");
+    return;
+  }
+  networkMode = "AP";
+  bootLog("OK SOFT_AP SSID=EcoRover");
+#ifndef AP_PASSWORD
+  Serial.println("Local pairing password: " + pass);
+#endif
+  Serial.println("AP_IP=" + WiFi.softAPIP().toString());
+  Serial.flush();
+}
+
+void startNetwork() {
+  // Only query station status after requesting a station connection.
+  if (strlen(STA_SSID)) {
+    bootLog("BEGIN WIFI_STA");
+    if (WiFi.mode(WIFI_STA)) {
+      WiFi.begin(STA_SSID, STA_PASSWORD);
+      uint32_t start = millis();
+      while (WiFi.status() != WL_CONNECTED && millis() - start < 8000) {
+        delay(20);
+      }
+      if (WiFi.status() == WL_CONNECTED) {
+        networkMode = "STA";
+        Serial.println("STA_IP=" + WiFi.localIP().toString());
+        return;
+      }
+    }
+    bootLog("STA unavailable; starting local AP");
+  }
+  startAP();
+}
+
 void setup() {
   Serial.begin(115200);
-  nano.begin(9600,SERIAL_8N1,13,14);
+  bootLog("\nEcoRover CAM v2 | USB boot log");
+  Serial.printf("CHIP=%s PSRAM_BYTES=%lu\n", ESP.getChipModel(),
+                (unsigned long)ESP.getPsramSize());
+
+  bootLog("BEGIN UART1");
+  nano.begin(9600, SERIAL_8N1, 13, 14);
+  bootLog("RETURN UART1");
+
+  // Preserve the initial stop request before accepting network traffic.
+  bootLog("BEGIN INITIAL_STOP");
   invalidate();
-  if (strlen(STA_SSID)) {
-    WiFi.mode(WIFI_STA); WiFi.begin(STA_SSID,STA_PASSWORD);
-    uint32_t start=millis();
-    while (WiFi.status()!=WL_CONNECTED && millis()-start<8000) delay(20);
-  }
-  if (WiFi.status()==WL_CONNECTED) networkMode="STA"; else startAP();
-  Serial.println(networkMode+" "+(networkMode=="STA"?WiFi.localIP():WiFi.softAPIP()).toString());
+  bootLog("RETURN INITIAL_STOP");
+
+  startNetwork();
+  bootLog("BEGIN CAMERA");
   startCamera();
+  bootLog("RETURN CAMERA");
+  bootLog("BEGIN HTTP");
   const char *headers[]={"Origin","Sec-Fetch-Site"};
   api.collectHeaders(headers,2);
   api.on("/health",HTTP_GET,[]() {
@@ -150,6 +234,15 @@ void setup() {
   api.on("/cmd",HTTP_GET,handleCmd);
   api.on("/result",HTTP_GET,result);
   api.begin();
+  bootLog("RETURN HTTP");
+  if (networkMode != "OFFLINE") {
+    IPAddress ip = networkMode == "STA" ? WiFi.localIP() : WiFi.softAPIP();
+    Serial.println("HEALTH=http://" + ip.toString() + "/health");
+    if (cameraReady) Serial.println("STREAM=http://" + ip.toString() + ":81/stream");
+  }
+  if (!cameraReady) Serial.println("STREAM=UNAVAILABLE");
+  Serial.println("SETUP_END NETWORK=" + networkMode);
+  Serial.flush();
 }
 void loop() {
   serviceUart();
