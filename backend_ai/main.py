@@ -41,6 +41,9 @@ class CameraStream:
         self.cap: cv2.VideoCapture | None = None
         self.using_synthetic: bool = False
         self.received_at = 0.0
+        self.frame_seq = 0
+        self._cached_raw_jpeg_seq = 0
+        self._cached_raw_jpeg: bytes | None = None
         self.lock = threading.Lock()
         self.latest_frame: np.ndarray | None = None
         self.running = False
@@ -132,20 +135,28 @@ class CameraStream:
             return
         self.cap = cap
         fail_streak = 0
+        is_http = self.raw_source.startswith("http://")
         while self.running:
             ok, frame = cap.read()
             if ok and frame is not None and frame.size > 0:
                 fail_streak = 0
-                self.using_synthetic = False
                 if frame.shape[1] != 640 or frame.shape[0] != 480:
                     frame = cv2.resize(frame, (640, 480), interpolation=cv2.INTER_AREA)
                 with self.lock:
                     self.latest_frame = frame
                     self.received_at = time.monotonic()
+                    self.frame_seq += 1
+                    self._cached_raw_jpeg = None
+                    self.using_synthetic = False
             else:
                 fail_streak += 1
-                if fail_streak >= 1:
+                with self.lock:
                     self.using_synthetic = True
+                    self.latest_frame = None
+                    self.received_at = 0.0
+                    self._cached_raw_jpeg = None
+                if is_http and fail_streak >= 2:
+                    break
                 time.sleep(0.05)
             time.sleep(0.025)
         cap.release()
@@ -162,9 +173,37 @@ class CameraStream:
         self.using_synthetic = True
         return self.generate_synthetic_frame(cam_angle=cam_angle, show_aruco=show_aruco)
 
+    def get_fresh_raw_jpeg(self) -> tuple[int, bytes] | None:
+        with self.lock:
+            if not self.fresh():
+                return None
+            if self._cached_raw_jpeg is not None and self._cached_raw_jpeg_seq == self.frame_seq:
+                return self.frame_seq, self._cached_raw_jpeg
+            frame = self.latest_frame.copy()
+            seq = self.frame_seq
+        ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        if not ok:
+            return None
+        data = encoded.tobytes()
+        with self.lock:
+            if self.frame_seq == seq and self.fresh():
+                self._cached_raw_jpeg_seq = seq
+                self._cached_raw_jpeg = data
+        return seq, data
+
     def stop(self) -> None:
         self.running = False
+        with self.lock:
+            self.using_synthetic = True
+            self.latest_frame = None
+            self.received_at = 0.0
+            self._cached_raw_jpeg = None
         # The capture thread owns the OpenCV handle, including release.
+
+    def join(self, timeout: float = 2.0) -> None:
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
 
 
 def draw_hud_overlay(
@@ -470,8 +509,10 @@ def build_status_payload() -> dict[str, Any]:
         "fsm": fsm_controller.get_state(),
         "ai_quota": gemini_engine.get_quota_state(),
         "camera": {
-            "source": camera_stream.raw_source, "fresh": camera_stream.fresh(),
+            "source": camera_stream.raw_source,
+            "fresh": camera_stream.fresh(),
             "using_synthetic": camera_stream.using_synthetic,
+            "frame_seq": camera_stream.frame_seq,
         },
         "local_vision": vis_health,
         "ai_events": fsm_controller.get_ai_events(50),
@@ -603,10 +644,20 @@ async def member_session(request: Request):
     bearer=request.headers.get("Authorization","")
     gemini_engine.worker.token=bearer[7:] if bearer.startswith("Bearer ") else None
     if gemini_engine.worker.token:
+        gemini_engine.auth_rejected = False
+        gemini_engine._until = 0.0
         await gemini_engine.sync_quota_from_worker()
-        fsm_controller.maybe_recover_hybrid()
+        if gemini_engine.known:
+            await asyncio.to_thread(cloud_sync.wake_pending)
+            fsm_controller.maybe_recover_hybrid()
+        else:
+            fsm_controller.active_engine = "OFFLINE_YOLO"
+            fsm_controller.hybrid_fallback_reason = (
+                gemini_engine.last_failure or "WORKER_UNAVAILABLE"
+            )
     else:
         gemini_engine.known=False
+        gemini_engine.auth_rejected = False
         fsm_controller.active_engine="OFFLINE_YOLO"
     await broadcast_current_status()
     return {"ok":True,"cloud_ready":gemini_engine.known}
@@ -681,10 +732,13 @@ async def connect_robot(req: ConnectRequest):
             previous = await fsm_controller.emergency_stop()
             if was_connected and not previous["ok"]:
                 raise ValueError("Previous rover STOP unconfirmed")
+            robot_client.connected = False
             robot_client.esp32_ip = ip
             source = configured_video(robot_client.mode,ip)
             if camera_stream.raw_source != source or not camera_stream.fresh():
-                camera_stream.stop()
+                old_stream = camera_stream
+                old_stream.stop()
+                await asyncio.to_thread(old_stream.join, 2.0)
                 camera_stream = CameraStream(source)
                 camera_stream.start()
                 for _ in range(40):
@@ -698,8 +752,10 @@ async def connect_robot(req: ConnectRequest):
             if not entry["ok"] or not robot_client.sensors_ok():
                 await robot_client.emergency_stop()
                 raise ValueError("STOP or sensor check failed")
+            await broadcast_current_status()
             return {"ok":True,"robot":robot_client.get_state()}
         except (ValueError, OSError, httpx.HTTPError) as exc:
+            await broadcast_current_status()
             raise HTTPException(503, "Rover connection failed") from exc
 
 
@@ -713,7 +769,13 @@ async def api_send_cmd(req: CmdRequest) -> dict[str, Any]:
         raise HTTPException(409,"Autonomy owns motion commands")
     if req.cmd.upper()=="S":
         stopped=await fsm_controller.emergency_stop()
-        return {"ok":stopped["ok"],"entry":robot_client.history[0],"robot":robot_client.get_state()}
+        await broadcast_current_status()
+        return {
+            "ok": stopped["ok"],
+            "mode": stopped["mode"],
+            "entry": stopped["entry"],
+            "robot": stopped["robot"],
+        }
     try:
         entry = await robot_client.send_command(req.cmd)
     except ValueError as exc:
@@ -943,34 +1005,76 @@ async def api_test_single_frame(req: SingleFrameTestRequest | None = None) -> di
     }
 
 
-def _mjpeg_generator():
+async def _raw_mjpeg_generator(request: Request):
+    last_seq = -1
+    while True:
+        if await request.is_disconnected():
+            break
+        if robot_client.mode != "ESP32_HTTP":
+            break
+        item = camera_stream.get_fresh_raw_jpeg()
+        if item is None:
+            break
+        seq, frame_bytes = item
+        if seq != last_seq:
+            last_seq = seq
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n"
+                + f"Content-Length: {len(frame_bytes)}\r\n\r\n".encode("ascii")
+                + frame_bytes
+                + b"\r\n"
+            )
+        await asyncio.sleep(0.03)
+
+
+@app.get("/api/camera/raw")
+async def camera_raw_feed(request: Request) -> StreamingResponse:
+    if robot_client.mode != "ESP32_HTTP":
+        raise HTTPException(409, "Raw rover stream requires ESP32_HTTP mode")
+    if not camera_stream.fresh():
+        raise HTTPException(503, "ESP32 camera unavailable or stale")
+    return StreamingResponse(
+        _raw_mjpeg_generator(request),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        },
+    )
+
+
+async def _mjpeg_generator(request: Request):
     global _last_mjpeg_ts
     while True:
-        _last_mjpeg_ts = time.time()
+        if await request.is_disconnected():
+            break
         try:
             raw = get_current_raw_frame()
         except RuntimeError:
-            time.sleep(.1)
+            await asyncio.sleep(0.1)
             continue
+        _last_mjpeg_ts = time.time()
         hud = draw_hud_overlay(raw, fsm_controller, robot_client, gemini_engine, local_vision)
         ok, encoded = cv2.imencode(".jpg", hud, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
         if ok:
             frame_bytes = encoded.tobytes()
             yield (
                 b"--frame\r\n"
-                b"Content-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n"
+                b"Content-Type: image/jpeg\r\n"
+                + f"Content-Length: {len(frame_bytes)}\r\n\r\n".encode("ascii")
+                + frame_bytes
+                + b"\r\n"
             )
-        time.sleep(0.065)
+        await asyncio.sleep(0.065)
 
 
 @app.get("/video_feed")
-async def video_feed() -> StreamingResponse:
+async def video_feed(request: Request) -> StreamingResponse:
     return StreamingResponse(
-        _mjpeg_generator(),
+        _mjpeg_generator(request),
         media_type="multipart/x-mixed-replace; boundary=frame",
         headers={
             "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-            "Access-Control-Allow-Origin": "*",
         },
     )
 

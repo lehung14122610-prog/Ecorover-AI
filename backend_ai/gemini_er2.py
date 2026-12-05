@@ -176,6 +176,7 @@ class GeminiER2Engine:
         self._next_slot_until = 0.0
         self._rpd_reset_until = 0.0
         self.last_failure = None
+        self.auth_rejected = False
         self._lock = asyncio.Lock()
 
     def is_configured(self):
@@ -217,7 +218,7 @@ class GeminiER2Engine:
         return base
 
     def can_recover_hybrid(self) -> bool:
-        if not self.is_configured():
+        if not self.is_configured() or self.auth_rejected:
             return False
         if self.is_mission_exhausted() or self.is_rpd_exhausted():
             return False
@@ -365,9 +366,27 @@ class GeminiER2Engine:
         try:
             res = await self.worker.call("GET", "/api/ai/quota")
             res.raise_for_status()
+            self.auth_rejected = False
+            self.last_failure = None
             self._observe(res.json(), retry_after_header=res.headers.get("Retry-After"))
+        except httpx.HTTPStatusError as exc:
+            self.known = False
+            status_code = exc.response.status_code
+            if status_code in (401, 403):
+                self.auth_rejected = True
+                self.last_failure = "AUTH_UNAUTHORIZED" if status_code == 401 else "AUTH_FORBIDDEN"
+                self.limit_reason = self.last_failure
+            else:
+                retry_wait = parse_retry_after_seconds(exc.response.headers.get("Retry-After"))
+                self.last_failure = "RATE_LIMIT" if status_code == 429 else "WORKER_UNAVAILABLE"
+                wait_sec = retry_wait if retry_wait > 0 else 30.0
+                self.last_retry_after_sec = wait_sec
+                self._until = max(self._until, time.monotonic() + wait_sec)
         except (httpx.HTTPError, ValueError):
             self.known = False
+            self.last_failure = "WORKER_UNAVAILABLE"
+            self.last_retry_after_sec = 30.0
+            self._until = max(self._until, time.monotonic() + 30.0)
         return self.get_quota_state()
 
     async def analyze_snapshot(
@@ -427,6 +446,7 @@ class GeminiER2Engine:
                 if isinstance(data, dict):
                     self._observe(data, retry_after_header=retry_hdr)
                 res.raise_for_status()
+                self.auth_rejected = False
                 self.last_failure = None
                 return {
                     **parse_er2_json(data["raw_text"]),
@@ -462,7 +482,23 @@ class GeminiER2Engine:
                         pass
 
                 now_mono = time.monotonic()
-                if self.is_mission_exhausted():
+                auth_status = (
+                    exc.response.status_code
+                    if isinstance(exc, httpx.HTTPStatusError)
+                    and exc.response.status_code in (401, 403)
+                    else 0
+                )
+                if auth_status:
+                    self.known = False
+                    self.auth_rejected = True
+                    self.last_failure = (
+                        "AUTH_UNAUTHORIZED" if auth_status == 401 else "AUTH_FORBIDDEN"
+                    )
+                    self.limit_reason = self.last_failure
+                    wait_sec = retry_wait if retry_wait > 0 else 30.0
+                    self.last_retry_after_sec = wait_sec
+                    self._until = max(self._until, now_mono + wait_sec)
+                elif self.is_mission_exhausted():
                     self.last_failure = "MISSION_LIMIT"
                     self.limit_reason = "mission_limit"
                     wait_sec = retry_wait if retry_wait > 0 else 30.0

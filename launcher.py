@@ -35,7 +35,7 @@ def read_frontend_sync_env():
             key, val = line.split("=", 1)
             key = key.strip()
             val = val.strip().strip('"').strip("'")
-            if key in ("WORKER_URL", "FIREBASE_WEB_CONFIG_FILE") and val and not env.get(key):
+            if key in ("WORKER_URL", "FIREBASE_WEB_CONFIG_FILE") and val and key not in env:
                 env[key] = val
     return env
 

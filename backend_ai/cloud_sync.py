@@ -129,7 +129,10 @@ class CloudSyncClient:
             or Path(__file__).with_name("outbox.sqlite3")
         )
         self.last_sync = None
-        self.queue_depth = None
+        try:
+            self.queue_depth = self.pending()
+        except (sqlite3.Error, OSError):
+            self.queue_depth = None
         self.lock = asyncio.Lock()
 
     def _open(self):
@@ -191,6 +194,16 @@ class CloudSyncClient:
         self.last_sync = await asyncio.to_thread(self._queue, frame_bgr, fields)
         self.queue_depth = await asyncio.to_thread(self.pending)
         return self.last_sync
+
+    def wake_pending(self) -> int:
+        """Reset retry backoff on queued outbox rows when connectivity/auth recovers."""
+        if not self.path.exists():
+            return 0
+        with closing(self._open()) as db, db:
+            cur = db.execute("UPDATE outbox SET attempts=0, next_try=0 WHERE next_try>0 OR attempts>0")
+            count = db.execute("SELECT count(*) FROM outbox").fetchone()[0]
+        self.queue_depth = count
+        return cur.rowcount
 
     def _next(self):
         with closing(self._open()) as db:

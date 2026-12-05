@@ -102,3 +102,102 @@ def test_launcher_reads_only_nonsecret_frontend_sync_env(tmp_path, monkeypatch):
     assert synced["WORKER_URL"] == "https://ecorover-ai-api-staging.lehung14122610.workers.dev"
     assert synced["FIREBASE_WEB_CONFIG_FILE"] == "C:/staging/fb.json"
     assert "FIREBASE_ID_TOKEN" not in synced
+
+    # Explicit empty WORKER_URL="" must NOT fall back to backend_ai/.env
+    monkeypatch.setenv("WORKER_URL", "")
+    monkeypatch.setenv("FIREBASE_WEB_CONFIG_FILE", "")
+    isolated = launcher.read_frontend_sync_env()
+    assert isolated["WORKER_URL"] == ""
+    assert isolated["FIREBASE_WEB_CONFIG_FILE"] == ""
+
+
+@pytest.mark.asyncio
+async def test_three_class_outbox_restart_backoff_wake_wrong_id_and_lost_ack(tmp_path):
+    from contextlib import closing
+    import json
+    import time
+
+    saved: dict[str, dict] = {}
+    attempts = 0
+    drop_first_reply = True
+    wrong_id_once = True
+
+    def receive(req):
+        nonlocal attempts, wrong_id_once
+        attempts += 1
+        body = json.loads(req.content)
+        ev_id = body["event_id"]
+        if wrong_id_once:
+            wrong_id_once = False
+            return httpx.Response(
+                200, json={"ok": True, "event_id": "00000000-0000-4000-8000-000000000000"}
+            )
+        first_save = ev_id not in saved
+        if first_save:
+            saved[ev_id] = body
+        if drop_first_reply and first_save and len(saved) == 1:
+            raise httpx.ReadTimeout("saved but reply lost")
+        return httpx.Response(200, json={"ok": True, "event_id": ev_id})
+
+    worker = WorkerClient("http://127.0.0.1", "fake-token", httpx.MockTransport(receive))
+    db_path = tmp_path / "offline_demo.sqlite3"
+    sync1 = CloudSyncClient(worker, db_path)
+
+    # Queue 3 distinct physical drops + 1 simulator drop; reject invalid drop_ack
+    queued = []
+    for idx, wtype in enumerate(("plastic_bottle", "aluminum_can", "paper")):
+        img = np.full((60, 80, 3), (20 + idx * 80, 90, 200 - idx * 60), dtype=np.uint8)
+        res = await sync1.push_collection_log(
+            img, wtype, 0.92, source="ESP32_HTTP", drop_ack="DONE:DROP", note=f"item-{idx}"
+        )
+        assert res["ok"] and res["byte_size"] < 45 * 1024
+        queued.append(res["event_id"])
+
+    sim_res = await sync1.push_collection_log(
+        np.zeros((60, 80, 3), np.uint8),
+        "paper",
+        0.88,
+        source="SIMULATOR",
+        drop_ack="DONE:DROP",
+        note="sim-item",
+    )
+    with pytest.raises(ValueError):
+        await sync1.push_collection_log(
+            np.zeros((60, 80, 3), np.uint8), "paper", 0.9, drop_ack="ERR:DROP"
+        )
+
+    # Simulate long offline backoff (180s) and backend restart while still offline
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("UPDATE outbox SET attempts=7, next_try=?", (time.time() + 180.0,))
+    restarted = CloudSyncClient(worker, db_path)
+    assert restarted.queue_depth == 4 and restarted.pending() == 4
+    assert await restarted.flush_one() is False  # still backed off
+
+    # Re-auth/connectivity recovery wakes pending rows immediately and resets offline backoff attempts
+    assert restarted.wake_pending() == 4
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute("SELECT MAX(attempts), MAX(next_try) FROM outbox").fetchone() == (0, 0)
+    # Attempt 1 receives mismatched event_id -> must NOT delete item
+    assert await restarted.flush_one() is False
+    assert restarted.pending() == 4
+    restarted.wake_pending()
+    # Attempt 2 saves event #1 then drops reply -> stays queued for retry
+    assert await restarted.flush_one() is False
+    assert restarted.pending() == 4
+    restarted.wake_pending()
+    # Drain remaining items cleanly
+    for _ in range(6):
+        if restarted.pending() == 0:
+            break
+        await restarted.flush_one()
+
+    assert restarted.pending() == 0
+    assert attempts == 6  # 1 wrong-id + 1 lost-ack + 4 confirmed
+    assert len(saved) == 4
+    physical = [v for v in saved.values() if v["source"] == "ESP32_HTTP"]
+    simulated = [v for v in saved.values() if v["source"] == "SIMULATOR"]
+    assert len(physical) == 3 and len(simulated) == 1
+    assert {v["event_id"] for v in physical} == set(queued)
+    assert {v["waste_type"] for v in physical} == {"plastic_bottle", "aluminum_can", "paper"}
+    assert simulated[0]["event_id"] == sim_res["event_id"]
+    assert all(v["image_base64"].startswith("data:image/jpeg;base64,") for v in saved.values())
