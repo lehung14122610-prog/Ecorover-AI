@@ -5,6 +5,8 @@ Arduino Nano V3 (`ATmega328P`, 30.720 B Flash, 2.048 B SRAM) hỗ trợ **hai c�
 1. **`firmware_nano/firmware_nano.ino`** (`ROVER_PROFILE_OPEN_FIELD = 0`, mặc định — **`LINE5`**): giữ nguyên hoàn toàn 5 mắt dò line `A0..A4` + nút dừng khẩn NC `A5` (tương thích ngược 100% với bản đợt 01–03).
 2. **`firmware_nano_open_field/firmware_nano_open_field.ino`** (`ROVER_PROFILE_OPEN_FIELD = 1` — **`OPEN_FIELD`**): cấu hình sân trường không vạch dùng 2 encoder quang `HC-020K` (`A0/A1`) + `GY-521 MPU6050` (`A2/A3` SoftI2C cực thu hở) + kẹp cố định `D11`; chân `A5` để trống hoàn toàn (không trang bị nút E-STOP vật lý NC).
 
+Xem [sơ đồ mạch và bảng đấu dây chi tiết của OPEN_FIELD](../docs/hardware/open-field-wiring.md) để đối chiếu hai nhánh nguồn, mức UART và các cảm biến.
+
 ## Sơ đồ kết nối tổng quát
 
 ```mermaid
