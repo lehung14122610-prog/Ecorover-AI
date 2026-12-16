@@ -1,0 +1,158 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 1120" width="1320" height="1120" role="img" aria-labelledby="title description">
+  <title id="title">EcoRover AI — Sơ đồ mạch tín hiệu OPEN_FIELD</title>
+  <desc id="description">Chân Arduino Nano, L298N, ESP32-CAM, HC-SR04, HC-020K, GY-521, servo và sơ đồ UART năm điện trở.</desc>
+  <rect x="0" y="0" width="1320" height="1120" rx="0" fill="#f2f6fa" stroke="#f2f6fa" stroke-width="1.5"/>
+  <rect x="54" y="28" width="1212" height="104" rx="14" fill="#15283b" stroke="#15283b" stroke-width="1.5"/>
+  <text x="76" y="54" text-anchor="start" fill="#b8d9f2" font-family="DejaVu Sans, Arial, sans-serif" font-size="14" font-weight="700">ECOROVER AI   /   TÍN HIỆU</text>
+  <text x="76" y="86" text-anchor="start" fill="#ffffff" font-family="DejaVu Sans, Arial, sans-serif" font-size="31" font-weight="700">Sơ đồ chân Arduino Nano V3</text>
+  <text x="77" y="112" text-anchor="start" fill="#e3edf5" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">ATmega328P • ESP32-CAM + OV3660 • UART 9600 8N1 • OPEN_FIELD</text>
+  <rect x="54" y="154" width="315" height="148" rx="12" fill="#ffffff" stroke="#c8d6e2" stroke-width="1.5"/>
+  <text x="73" y="181" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="700">ESP32-CAM</text>
+  <text x="73" y="214" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">GPIO14 / TX · B13</text>
+  <text x="73" y="253" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">GPIO13 / RX · C4</text>
+  <text x="73" y="282" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">5V → +5V_CAM • GND → GND chung</text>
+  <rect x="54" y="336" width="315" height="168" rx="12" fill="#ffffff" stroke="#c8d6e2" stroke-width="1.5"/>
+  <text x="73" y="365" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="700">2 encoder sau HC-020K</text>
+  <text x="73" y="395" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Encoder trái • OUT</text>
+  <text x="73" y="466" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Encoder phải • OUT</text>
+  <text x="73" y="488" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Mỗi encoder: VCC 5 V / GND</text>
+  <rect x="54" y="543" width="315" height="213" rx="12" fill="#ffffff" stroke="#c8d6e2" stroke-width="1.5"/>
+  <text x="73" y="573" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="700">GY-521 / MPU6050</text>
+  <text x="73" y="603" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">SDA • I²C open-drain</text>
+  <text x="73" y="640" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">SCL • I²C open-drain</text>
+  <text x="73" y="674" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">SDA/SCL kéo lên đường logic 3,3 V</text>
+  <text x="73" y="701" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">VCC theo phiên bản module</text>
+  <text x="73" y="728" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">GND → GND chung</text>
+  <rect x="555" y="153" width="215" height="613" rx="12" fill="#e8f2fa" stroke="#c8d6e2" stroke-width="1.5"/>
+  <text x="575" y="185" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="19" font-weight="700">Arduino Nano V3</text>
+  <path d="M665 207V646" fill="none" stroke="#c8d6e2" stroke-width="1" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M572 664H751" fill="none" stroke="#c8d6e2" stroke-width="1" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="576" y="690" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">5V → +5V_NANO</text>
+  <text x="576" y="716" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">GND chung</text>
+  <text x="576" y="741" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">D10, A5 để trống</text>
+  <rect x="934" y="153" width="332" height="305" rx="12" fill="#ffffff" stroke="#c8d6e2" stroke-width="1.5"/>
+  <text x="953" y="185" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="700">L298N / điều khiển</text>
+  <text x="953" y="221" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">IN1 · chiều trái</text>
+  <text x="953" y="255" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">IN2 · chiều trái</text>
+  <text x="953" y="289" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">ENA · PWM trái</text>
+  <text x="953" y="323" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">IN3 · chiều phải</text>
+  <text x="953" y="357" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">IN4 · chiều phải</text>
+  <text x="953" y="391" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">ENB · PWM phải</text>
+  <text x="953" y="420" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Mỗi EN kéo xuống GND bằng 10 kΩ</text>
+  <text x="953" y="443" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Tháo jumper ENA / ENB khi dùng PWM</text>
+  <rect x="934" y="485" width="332" height="126" rx="12" fill="#ffffff" stroke="#c8d6e2" stroke-width="1.5"/>
+  <text x="953" y="515" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="700">HC-SR04 / siêu âm</text>
+  <text x="953" y="549" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">TRIG · vào cảm biến</text>
+  <text x="953" y="580" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">ECHO · ra cảm biến</text>
+  <text x="1126" y="601" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400">VCC 5 V / GND</text>
+  <rect x="934" y="633" width="332" height="123" rx="12" fill="#ffffff" stroke="#c8d6e2" stroke-width="1.5"/>
+  <text x="953" y="660" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="700">Servo / chân tín hiệu</text>
+  <text x="953" y="685" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">SG90 · xoay camera</text>
+  <text x="953" y="729" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">MG90S · kẹp cố định</text>
+  <path d="M369 208H555" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="369" cy="208" r="4.4" fill="#165689"/>
+  <circle cx="555" cy="208" r="4.4" fill="#165689"/>
+  <text x="573" y="214" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="700">D0</text>
+  <path d="M369 247H555" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="369" cy="247" r="4.4" fill="#165689"/>
+  <circle cx="555" cy="247" r="4.4" fill="#165689"/>
+  <text x="573" y="253" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="700">D1</text>
+  <path d="M369 389H555" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="369" cy="389" r="4.4" fill="#165689"/>
+  <circle cx="555" cy="389" r="4.4" fill="#165689"/>
+  <text x="573" y="395" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="700">A0</text>
+  <path d="M369 460H555" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="369" cy="460" r="4.4" fill="#165689"/>
+  <circle cx="555" cy="460" r="4.4" fill="#165689"/>
+  <text x="573" y="466" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="700">A1</text>
+  <path d="M369 597H555" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="369" cy="597" r="4.4" fill="#165689"/>
+  <circle cx="555" cy="597" r="4.4" fill="#165689"/>
+  <text x="573" y="603" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="700">A2</text>
+  <path d="M369 634H555" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="369" cy="634" r="4.4" fill="#165689"/>
+  <circle cx="555" cy="634" r="4.4" fill="#165689"/>
+  <text x="573" y="640" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="700">A3</text>
+  <path d="M770 215H934" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="770" cy="215" r="4.4" fill="#165689"/>
+  <circle cx="934" cy="215" r="4.4" fill="#165689"/>
+  <text x="751" y="221" text-anchor="end" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="700">D4</text>
+  <path d="M770 249H934" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="770" cy="249" r="4.4" fill="#165689"/>
+  <circle cx="934" cy="249" r="4.4" fill="#165689"/>
+  <text x="751" y="255" text-anchor="end" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="700">D7</text>
+  <path d="M770 283H934" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="770" cy="283" r="4.4" fill="#165689"/>
+  <circle cx="934" cy="283" r="4.4" fill="#165689"/>
+  <text x="751" y="289" text-anchor="end" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="700">D5</text>
+  <path d="M770 317H934" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="770" cy="317" r="4.4" fill="#165689"/>
+  <circle cx="934" cy="317" r="4.4" fill="#165689"/>
+  <text x="751" y="323" text-anchor="end" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="700">D8</text>
+  <path d="M770 351H934" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="770" cy="351" r="4.4" fill="#165689"/>
+  <circle cx="934" cy="351" r="4.4" fill="#165689"/>
+  <text x="751" y="357" text-anchor="end" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="700">D12</text>
+  <path d="M770 385H934" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="770" cy="385" r="4.4" fill="#165689"/>
+  <circle cx="934" cy="385" r="4.4" fill="#165689"/>
+  <text x="751" y="391" text-anchor="end" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="700">D6</text>
+  <path d="M770 543H934" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="770" cy="543" r="4.4" fill="#165689"/>
+  <circle cx="934" cy="543" r="4.4" fill="#165689"/>
+  <text x="751" y="549" text-anchor="end" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="700">D3</text>
+  <path d="M770 574H934" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="770" cy="574" r="4.4" fill="#165689"/>
+  <circle cx="934" cy="574" r="4.4" fill="#165689"/>
+  <text x="751" y="580" text-anchor="end" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="700">D2</text>
+  <path d="M770 679H934" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="770" cy="679" r="4.4" fill="#165689"/>
+  <circle cx="934" cy="679" r="4.4" fill="#165689"/>
+  <text x="751" y="685" text-anchor="end" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="700">D9</text>
+  <path d="M770 723H934" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="770" cy="723" r="4.4" fill="#165689"/>
+  <circle cx="934" cy="723" r="4.4" fill="#165689"/>
+  <text x="751" y="729" text-anchor="end" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="700">D11</text>
+  <text x="460" y="197" text-anchor="middle" fill="#165689" font-family="DejaVu Sans, Arial, sans-serif" font-size="14" font-weight="400">TX → RX</text>
+  <text x="462" y="236" text-anchor="middle" fill="#165689" font-family="DejaVu Sans, Arial, sans-serif" font-size="14" font-weight="400">RX ← chia áp ← TX</text>
+  <rect x="54" y="789" width="591" height="257" rx="12" fill="#ffffff" stroke="#c8d6e2" stroke-width="1.5"/>
+  <rect x="663" y="789" width="603" height="257" rx="12" fill="#ffffff" stroke="#c8d6e2" stroke-width="1.5"/>
+  <text x="73" y="821" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="700">Nano TX → ESP32 RX</text>
+  <text x="681" y="821" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="700">ESP32 TX → Nano RX</text>
+  <text x="73" y="846" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Ba điện trở 1 kΩ · nút C4 đo 3,1 V</text>
+  <text x="681" y="846" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Hai điện trở 1 kΩ · nút B13 đo 3,2 V</text>
+  <text x="92" y="886" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Nano D1</text>
+  <text x="337" y="886" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">ESP32 GPIO13</text>
+  <path d="M92 901H165M223 901H475" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M165 901H173l5 -8 8 16 8 -16 8 16 8 -16 5 8H223" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="194" y="873" text-anchor="middle" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">R1  1 kΩ</text>
+  <circle cx="302" cy="901" r="4.4" fill="#165689"/>
+  <text x="302" y="885" text-anchor="middle" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="700">C4</text>
+  <path d="M302 901V923" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M302 923v7l-8 5 16 7 -16 7 16 7 -8 4v7" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="320" y="950" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">R2  1 kΩ</text>
+  <path d="M302 967v7l-8 5 16 7 -16 7 16 7 -8 4v7" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="320" y="987" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">R3  1 kΩ</text>
+  <path d="M302 1011V1018" fill="none" stroke="#405365" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M290 1018H314M294 1024H310M298 1030H306" fill="none" stroke="#405365" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="319" y="1025" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">GND · C10</text>
+  <text x="693" y="886" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">ESP32 GPIO14</text>
+  <text x="993" y="886" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Nano D0</text>
+  <path d="M693 901H1100" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="938" cy="901" r="4.4" fill="#165689"/>
+  <text x="938" y="885" text-anchor="middle" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="700">B13</text>
+  <path d="M938 901V923" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M938 923v7l-8 5 16 7 -16 7 16 7 -8 4v7" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="956" y="950" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">R4  1 kΩ</text>
+  <path d="M938 967v7l-8 5 16 7 -16 7 16 7 -8 4v7" fill="none" stroke="#165689" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="956" y="987" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">R5  1 kΩ</text>
+  <path d="M938 1011V1018" fill="none" stroke="#405365" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M926 1018H950M930 1024H946M934 1030H942" fill="none" stroke="#405365" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="956" y="1025" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">GND · C10</text>
+  <text x="838" y="975" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="14" font-weight="400">C16 · 1,6 V</text>
+  <path d="M916 967H938" fill="none" stroke="#405365" stroke-width="1" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="938" cy="967" r="4.4" fill="#165689"/>
+  <path d="M54 1072H1266" fill="none" stroke="#c8d6e2" stroke-width="1" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="54" y="1097" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">EcoRover AI  /  OPEN_FIELD  /  15.12.2026</text>
+  <text x="1266" y="1097" text-anchor="end" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">TÍN HIỆU  /  2/2</text>
+</svg>

@@ -170,6 +170,24 @@
       btnDrop: 'THẢ RÁC (D)',
       btnSensor: 'ĐỌC CẢM BIẾN (Q)',
       stateIdle: 'ĐANG DỪNG (S)',
+      stateUnknown: 'CHƯA RÕ TRẠNG THÁI',
+      estopBadgeSending: 'ĐANG GỬI PHANH...',
+      estopBadgeAck: 'ĐÃ NHẬN ACK PHANH (S)',
+      estopBadgeSim: 'CHỈ DỪNG MÔ PHỎNG (S)',
+      estopBadgeUnconfirmed: 'CHƯA XÁC NHẬN DỪNG!',
+      estopSendingMsg: 'Đang gửi lệnh phanh khẩn cấp (S) qua HTTP...',
+      estopAckMsg:
+        'Đã nhận ACK OK:STOP từ bộ điều khiển xe (ESP32_HTTP). Lưu ý: phản hồi phần mềm không đo được bánh xe đã đứng hẳn.',
+      estopSimMsg: 'Chỉ dừng mô phỏng (SIMULATOR) — không phải xác nhận dừng xe thật.',
+      estopMockOnlyMsg: 'Chỉ dừng mô phỏng trên trình duyệt — trang công khai không điều khiển xe thật.',
+      estopUnconfirmedMsg:
+        'CHƯA XÁC NHẬN DỪNG XE THẬT — dùng công tắc/ngắt nguồn vật lý ngay nếu xe đang chạy!',
+      estopPublicBlocked:
+        'Trang công khai không được điều khiển xe — hãy mở Cockpit cục bộ (localhost).',
+      estopReasonTimeout: 'hết thời gian chờ HTTP',
+      estopReasonNetwork: 'không liên lạc được Backend :8000',
+      estopReasonUnknownSource: 'chưa biết nguồn xác nhận',
+      estopReasonInvalidReply: 'phản hồi không hợp lệ',
       stateFwd: 'ĐANG TIẾN (F)',
       stateBack: 'ĐANG LÙI (B)',
       stateLeft: 'QUAY TRÁI (L)',
@@ -209,6 +227,9 @@
       msgLogSaved: 'Đã lưu bằng chứng (+1 món) lên Firebase RTDB!',
       msgResetDone: 'Đã xóa sạch dữ liệu mẫu trên Firebase RTDB.',
       msgWebcamErr: 'Không mở được Webcam. Đã giữ chế độ Canvas mô phỏng.',
+      cameraOfflineWarn: 'Camera ESP32-CAM chưa sẵn sàng hoặc đã mất tín hiệu — bấm Kết nối để mở lại.',
+      cameraLostWarn: 'Mất hình camera ESP32-CAM — xe đã dừng & khóa an toàn. Bấm Kết nối lại khi camera ổn định.',
+      cameraPublicBlocked: 'Trang công khai không tải video robot cục bộ — hãy mở Cockpit cục bộ (localhost).',
 
       // Live Page
       liveTitle: 'Bảng Theo Dõi Tác Động Môi Trường Thời Gian Thực',
@@ -487,6 +508,25 @@
       btnDrop: 'RELEASE (D)',
       btnSensor: 'PING SONAR (Q)',
       stateIdle: 'STOPPED (S)',
+      stateUnknown: 'STATE UNKNOWN',
+      estopBadgeSending: 'SENDING E-STOP...',
+      estopBadgeAck: 'STOP ACK RECEIVED (S)',
+      estopBadgeSim: 'SIMULATOR STOP ONLY (S)',
+      estopBadgeUnconfirmed: 'STOP UNCONFIRMED!',
+      estopSendingMsg: 'Sending emergency stop (S) over HTTP...',
+      estopAckMsg:
+        'Controller ACK OK:STOP received (ESP32_HTTP). Note: software ACK cannot verify physical wheel stop.',
+      estopSimMsg: 'Simulator stop only (SIMULATOR) — NOT confirmation that a physical rover stopped.',
+      estopMockOnlyMsg:
+        'Browser mock simulation stopped only — public pages cannot control a physical rover.',
+      estopUnconfirmedMsg:
+        'PHYSICAL ROVER STOP UNCONFIRMED — use the physical kill switch / cut power immediately if the rover is moving!',
+      estopPublicBlocked:
+        'Public pages cannot control the rover — open the local Cockpit (localhost) to operate.',
+      estopReasonTimeout: 'HTTP timeout',
+      estopReasonNetwork: 'Backend :8000 unreachable',
+      estopReasonUnknownSource: 'unknown confirmation source',
+      estopReasonInvalidReply: 'invalid reply',
       stateFwd: 'MOVING FWD (F)',
       stateBack: 'REVERSING (B)',
       stateLeft: 'TURNING LEFT (L)',
@@ -526,6 +566,9 @@
       msgLogSaved: 'Uploaded evidence log (+1 item) to Firebase RTDB!',
       msgResetDone: 'All demo data has been reset on Firebase RTDB.',
       msgWebcamErr: 'Unable to access Webcam. Staying on Simulated Canvas.',
+      cameraOfflineWarn: 'ESP32-CAM stream is offline or stale — click Connect to reopen.',
+      cameraLostWarn: 'ESP32-CAM feed lost — rover stopped & safety-latched. Click Connect once camera recovers.',
+      cameraPublicBlocked: 'Public pages cannot load local rover video — open the local Cockpit (localhost).',
 
       // Live Page
       liveTitle: 'Real-Time Environmental Impact Dashboard',

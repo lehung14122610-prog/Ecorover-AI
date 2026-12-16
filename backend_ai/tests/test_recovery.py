@@ -311,3 +311,121 @@ async def test_monitor_stops_fsm_and_requests_motor_stop(tmp_path, monkeypatch, 
     finally:
         monitor.cancel()
         await asyncio.gather(monitor, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_hybrid_timeout_over_3s_still_falls_back_to_offline_yolo(tmp_path, monkeypatch):
+    """Worker timeouts exceeding the 3s frame-staleness guard must still fall back to OFFLINE_YOLO."""
+    import time
+    import autonomous_fsm as fsm_mod
+
+    clock = {"t": 100.0}
+    real_monotonic = time.monotonic
+
+    def fake_timeout(_req):
+        clock["t"] += 4.2  # simulate >3s network hang before ReadTimeout
+        raise httpx.ReadTimeout("worker hung offline")
+
+    monkeypatch.setattr(fsm_mod.time, "monotonic", lambda: clock["t"])
+    engine = GeminiER2Engine(
+        WorkerClient("http://127.0.0.1", "dummy", httpx.MockTransport(fake_timeout))
+    )
+    engine.known = True
+    fsm = AutonomousFSM(
+        RobotClient(),
+        engine,
+        LocalVisionEngine(preferred_device="cpu"),
+        CloudSyncClient(db_path=tmp_path / "timeout_fb.sqlite3"),
+        default_engine="HYBRID",
+    )
+    fsm.active_engine = "HYBRID"
+    frame = np.zeros((32, 32, 3), np.uint8)
+    await fsm._async_hybrid_er2_scan(frame)
+    assert fsm.active_engine == "OFFLINE_YOLO"
+    assert fsm.hybrid_fallback_reason == "WORKER_UNAVAILABLE"
+    assert engine.get_er2_cooldown_remaining() > 0.0
+    monkeypatch.setattr(fsm_mod.time, "monotonic", real_monotonic)
+
+
+@pytest.mark.asyncio
+async def test_member_session_rejects_expired_unauthorized_offline_and_wakes_on_recovery(
+    tmp_path, monkeypatch
+):
+    from contextlib import closing
+    import sqlite3
+    import time
+    import main
+
+    state = {"status": 401}
+
+    def upstream(req):
+        if state["status"] != 200:
+            return httpx.Response(state["status"], json={"ok": False, "error": "denied"})
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "calls_used": 1,
+                "max_calls": 200,
+                "project_rpm_used": 0,
+                "project_rpm_limit": 5,
+                "project_rpd_used": 1,
+                "project_rpd_limit": 20,
+            },
+        )
+
+    worker = WorkerClient("http://127.0.0.1", None, httpx.MockTransport(upstream))
+    engine = GeminiER2Engine(worker)
+    db_path = tmp_path / "member_wake.sqlite3"
+    sync = CloudSyncClient(worker, db_path)
+    await sync.push_collection_log(
+        np.zeros((20, 20, 3), np.uint8), "paper", 0.9, drop_ack="DONE:DROP"
+    )
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("UPDATE outbox SET attempts=6, next_try=?", (time.time() + 240.0,))
+
+    fsm = AutonomousFSM(
+        RobotClient(),
+        engine,
+        LocalVisionEngine(preferred_device="cpu"),
+        sync,
+        default_engine="HYBRID",
+    )
+    monkeypatch.setattr(main, "gemini_engine", engine)
+    monkeypatch.setattr(main, "cloud_sync", sync)
+    monkeypatch.setattr(main, "fsm_controller", fsm)
+
+    transport = httpx.ASGITransport(app=main.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        for code in (401, 403, 503):
+            state["status"] = code
+            res = await client.post(
+                "/api/member-session",
+                headers={"Origin": "http://localhost:5500", "Authorization": "Bearer fake-jwt"},
+            )
+            assert res.status_code == 200
+            assert res.json()["cloud_ready"] is False
+            assert fsm.active_engine == "OFFLINE_YOLO"
+            assert engine.can_recover_hybrid() is False
+
+        # When Worker & valid token recover: wakes backed-off outbox & allows HYBRID recovery
+        state["status"] = 200
+        res_ok = await client.post(
+            "/api/member-session",
+            headers={"Origin": "http://localhost:5500", "Authorization": "Bearer fresh-jwt"},
+        )
+        assert res_ok.status_code == 200
+        assert res_ok.json()["cloud_ready"] is True
+        assert fsm.active_engine == "HYBRID"
+        with closing(sqlite3.connect(db_path)) as db:
+            next_try = db.execute("SELECT next_try FROM outbox").fetchone()[0]
+        assert next_try == 0
+
+        # Manual OFFLINE_YOLO stays OFFLINE_YOLO even after valid member-session refresh
+        fsm.set_engine("OFFLINE_YOLO")
+        res_manual = await client.post(
+            "/api/member-session",
+            headers={"Origin": "http://localhost:5500", "Authorization": "Bearer fresh-jwt"},
+        )
+        assert res_manual.status_code == 200
+        assert fsm.active_engine == "OFFLINE_YOLO"

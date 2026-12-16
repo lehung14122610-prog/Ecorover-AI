@@ -23,8 +23,12 @@
     lastBackendUartTs: 0,
     lastAiEventId: 0,
     videoSource: 'mock', // 'mock' | 'webcam' | 'esp32' | 'backend_ai'
-    espIp: '', robotMode:'SIMULATOR',
+    espIp: '',
+    robotMode: null,
     espConnected: false,
+    cameraFresh: false,
+    estopState: null, // null | 'sending' | 'ack_hardware' | 'simulator_only' | 'unconfirmed'
+    estopMeta: null,
     driveCmd: 'S',
     clawClosed: false,
     camAngle: 90,
@@ -42,6 +46,58 @@
   let sliderTimer = null;
   let aiWs = null;
   let aiReconnectTimer = null;
+  let commandEpoch = 0;
+  let estopAttemptId = 0;
+  let estopInFlight = false;
+  let lastSpaceRepeatTs = 0;
+  const activeMotionCtrls = new Set();
+  const BLANK_IMG_DATA_URI =
+    'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
+
+  function clearStreamImg(imgEl) {
+    if (!imgEl) return;
+    if (imgEl.getAttribute('src')) {
+      imgEl.src = BLANK_IMG_DATA_URI;
+    }
+    imgEl.removeAttribute('src');
+  }
+
+  function releaseActiveMedia() {
+    clearStreamImg(els.espStreamImg);
+    clearStreamImg(els.aiStreamImg);
+    if (state.webcamStream) {
+      state.webcamStream.getTracks().forEach((tr) => tr.stop());
+      state.webcamStream = null;
+    }
+  }
+
+  function isLocalCockpit() {
+    return window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+  }
+
+  function isTextEntryTarget(target) {
+    if (!target) return false;
+    if (target.isContentEditable) return true;
+    const tag = (target.tagName || '').toUpperCase();
+    if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (tag !== 'INPUT') return false;
+    const type = String(target.type || 'text').toLowerCase();
+    return !['range', 'button', 'submit', 'reset', 'checkbox', 'radio'].includes(type);
+  }
+
+  function cancelPendingUiCommands() {
+    commandEpoch += 1;
+    if (sliderTimer !== null) {
+      clearTimeout(sliderTimer);
+      sliderTimer = null;
+    }
+    activeMotionCtrls.forEach((ctrl) => {
+      try {
+        ctrl.abort();
+      } catch {}
+    });
+    activeMotionCtrls.clear();
+  }
 
   function cacheElements() {
     els = {
@@ -66,6 +122,7 @@
       camAngleSlider: document.getElementById('camAngleSlider'),
       camAngleText: document.getElementById('camAngleText'),
       driveStateBadge: document.getElementById('driveStateBadge'),
+      estopStatusBanner: document.getElementById('estopStatusBanner'),
       aiEngineSelect: document.getElementById('aiEngineSelect'),
       toggleAmbientBtn: document.getElementById('toggleAmbientBtn'),
       aiQuotaBadge: document.getElementById('aiQuotaBadge'),
@@ -177,14 +234,16 @@
     els.cloudToast.className = isError ? 'toast-bar err' : 'toast-bar';
   }
 
-  function appendUartLog(cmd, note = '') {
+  function appendUartLog(cmd, note = '', explicitMode = null) {
     if (!els.uartLogBox) return;
     const now = new Date();
     const ts =
       now.toTimeString().slice(0, 8) + '.' + String(now.getMilliseconds()).padStart(3, '0');
     const line = document.createElement('div');
     line.className = 'uart-line';
-    const modeTag = state.videoSource === 'mock' ? 'SIMULATOR' : state.robotMode;
+    const modeTag =
+      explicitMode ||
+      (state.videoSource === 'mock' ? 'SIMULATOR' : state.robotMode || 'UNKNOWN');
     line.textContent = `${ts}  ${cmd}  [${modeTag}] ${note}`;
     els.uartLogBox.prepend(line);
     while (els.uartLogBox.children.length > 80) {
@@ -192,21 +251,117 @@
     }
   }
 
+  function formatEstopDetail(meta) {
+    if (!meta) return '';
+    const parts = [];
+    if (meta.reasonKey) parts.push(i18n().t(meta.reasonKey));
+    if (meta.detail) parts.push(String(meta.detail));
+    return parts.join(' · ');
+  }
+
+  function getEstopCommandSummary() {
+    if (!state.estopState) return null;
+    const meta = state.estopMeta || {};
+    if (state.estopState === 'sending') return 'S · sending';
+    if (state.estopState === 'ack_hardware') return `S · ACK · ${meta.reply || 'OK:STOP'} (ESP32_HTTP)`;
+    if (state.estopState === 'simulator_only') return `S · SIMULATOR · ${meta.reply || 'MOCK'}`;
+    const detail = formatEstopDetail(meta);
+    return `S · UNCONFIRMED${detail ? ' · ' + detail : ''}`;
+  }
+
+  function getEstopBannerMessage() {
+    if (!state.estopState) return '';
+    const meta = state.estopMeta || {};
+    if (state.estopState === 'sending') return i18n().t('estopSendingMsg');
+    if (state.estopState === 'ack_hardware') return i18n().t('estopAckMsg');
+    if (state.estopState === 'simulator_only') {
+      return meta.mockOnly ? i18n().t('estopMockOnlyMsg') : i18n().t('estopSimMsg');
+    }
+    if (meta.publicBlocked) return i18n().t('estopPublicBlocked');
+    const detail = formatEstopDetail(meta);
+    return detail
+      ? `${i18n().t('estopUnconfirmedMsg')} (${detail})`
+      : i18n().t('estopUnconfirmedMsg');
+  }
+
+  function renderEstopStatus() {
+    if (!els.estopStatusBanner) return;
+    if (!state.estopState) {
+      els.estopStatusBanner.hidden = true;
+      els.estopStatusBanner.removeAttribute('data-estop-state');
+      els.estopStatusBanner.className = 'estop-status-banner';
+      els.estopStatusBanner.textContent = '';
+      return;
+    }
+    const clsMap = {
+      sending: 'sending',
+      ack_hardware: 'ack-hardware',
+      simulator_only: 'simulator-only',
+      unconfirmed: 'unconfirmed'
+    };
+    els.estopStatusBanner.hidden = false;
+    els.estopStatusBanner.setAttribute('data-estop-state', state.estopState);
+    els.estopStatusBanner.className = `estop-status-banner ${clsMap[state.estopState] || 'unconfirmed'}`;
+    els.estopStatusBanner.textContent = getEstopBannerMessage();
+  }
+
+  function setEstopState(kind, meta = null) {
+    state.estopState = kind;
+    state.estopMeta = meta;
+    renderEstopStatus();
+    updateDriveBadge(state.driveCmd);
+    const cmdEl = document.getElementById('commandState');
+    const summary = getEstopCommandSummary();
+    if (cmdEl && summary) cmdEl.textContent = summary;
+    const msg = getEstopBannerMessage();
+    if (msg) setToast(msg, kind === 'unconfirmed');
+  }
+
+  function clearEstopState() {
+    if (!state.estopState) return;
+    state.estopState = null;
+    state.estopMeta = null;
+    renderEstopStatus();
+  }
+
   function updateDriveBadge(cmd) {
+    state.lastDriveBadgeCmd = cmd;
+    if (!els.driveStateBadge) return;
+    if (state.estopState) {
+      const estopBadgeMap = {
+        sending: ['estopBadgeSending', 'drive-state-badge pending'],
+        ack_hardware: ['estopBadgeAck', 'drive-state-badge stopped'],
+        simulator_only: ['estopBadgeSim', 'drive-state-badge sim-stopped'],
+        unconfirmed: ['estopBadgeUnconfirmed', 'drive-state-badge unconfirmed']
+      };
+      const spec = estopBadgeMap[state.estopState];
+      if (spec) {
+        els.driveStateBadge.setAttribute('data-i18n', spec[0]);
+        els.driveStateBadge.textContent = i18n().t(spec[0]);
+        els.driveStateBadge.className = spec[1];
+        return;
+      }
+    }
     const map = {
       S: 'stateIdle',
       F: 'stateFwd',
+      V: 'stateFwd',
       B: 'stateBack',
       L: 'stateLeft',
       R: 'stateRight',
       G: 'stateGrip',
-      D: 'stateDrop'
+      D: 'stateDrop',
+      UNKNOWN: 'stateUnknown'
     };
-    const key = map[cmd] || 'stateIdle';
+    const key = map[cmd] || 'stateUnknown';
     els.driveStateBadge.setAttribute('data-i18n', key);
     els.driveStateBadge.textContent = i18n().t(key);
     els.driveStateBadge.className =
-      cmd === 'S' ? 'drive-state-badge stopped' : 'drive-state-badge';
+      key === 'stateUnknown'
+        ? 'drive-state-badge unknown'
+        : cmd === 'S'
+          ? 'drive-state-badge stopped'
+          : 'drive-state-badge';
   }
 
   function setAiOnlineBadge(online) {
@@ -389,7 +544,7 @@
       state.espConnected = robot.connected === true;
       state.espIp = robot.esp32_ip;
       if (document.activeElement !== els.espIpInput && !els.espIpInput.value) els.espIpInput.value = robot.esp32_ip;
-      if (state.videoSource !== 'mock') updateDriveBadge(robot.drive_state);
+      if (!estopInFlight && state.videoSource !== 'mock') updateDriveBadge(robot.drive_state);
       if (typeof robot.cam_angle === 'number' && state.videoSource === 'backend_ai') {
         setCamAngleUI(robot.cam_angle, false);
       }
@@ -398,7 +553,7 @@
       }
       if (robot.last_ts && robot.last_ts > state.lastBackendUartTs) {
         state.lastBackendUartTs = robot.last_ts;
-        appendUartLog(robot.last_cmd || 'S', robot.last_reply || '');
+        appendUartLog(robot.last_cmd || 'S', robot.last_reply || '', robot.mode || null);
       }
     }
 
@@ -470,16 +625,57 @@
     const r=data?.robot, f=data?.fsm;
     if (!r || !f) {
       for (const id of ['roverLink','frameSource','commandState','lineState','sonarState','sortingState','observedMarker','cloudModel','quotaState','syncQueue']) set(id,'—');
+      const estopSummary = getEstopCommandSummary();
+      if (estopSummary) set('commandState', estopSummary);
       return;
     }
     const active=r.pending && !['Q','T','H'].includes(r.pending.cmd) ? r.pending : null;
     const command=active || (r.safety_blocked && r.last_fault) || r.last_actuation;
     set('roverLink',[r.mode,r.network,r.esp32_ip,r.mode==='ESP32_HTTP' && !r.connected ? i18n().t('linkOffline') : '',r.safety_blocked ? i18n().t('safetyBlocked') : ''].filter(Boolean).join(' · '));
-    set('frameSource',[data.camera?.source,data.camera?.using_synthetic ? 'SIMULATOR' : data.camera?.fresh ? 'LIVE' : '—'].join(' · '));
+    const camStateLabel =
+      r.mode === 'ESP32_HTTP'
+        ? data.camera?.fresh
+          ? 'LIVE'
+          : i18n().t('linkOffline')
+        : data.camera?.using_synthetic
+          ? 'SIMULATOR'
+          : data.camera?.fresh
+            ? 'LIVE'
+            : '—';
+    set('frameSource', [data.camera?.source, camStateLabel].filter(Boolean).join(' · '));
+    const wasCameraFresh = state.cameraFresh;
+    state.cameraFresh = Boolean(data.camera?.fresh);
+    if (r.mode === 'ESP32_HTTP' && !state.cameraFresh) {
+      if (state.videoSource === 'esp32' && els.espStreamImg && els.espStreamImg.getAttribute('src')) {
+        clearStreamImg(els.espStreamImg);
+      }
+      if (state.videoSource === 'backend_ai' && els.aiStreamImg && els.aiStreamImg.getAttribute('src')) {
+        clearStreamImg(els.aiStreamImg);
+      }
+      if (wasCameraFresh && (state.videoSource === 'esp32' || state.videoSource === 'backend_ai')) {
+        setToast(i18n().t('cameraLostWarn'), true);
+      }
+    }
     set('lineState',r.line ? [...r.line].map(bit=>bit==='1'?'●':'○').join(' ') : '—');
     document.getElementById('lineState').setAttribute('aria-label',r.line || '—');
     set('sonarState',r.distance_cm == null ? r.distance_status : r.distance_cm+' cm');
-    set('commandState',command ? [command.cmd,command.status,command.reply].filter(Boolean).join(' · ') : '—');
+    const estopSummary = getEstopCommandSummary();
+    const keepEstopSummary =
+      Boolean(estopSummary) &&
+      (estopInFlight ||
+        (state.estopState === 'unconfirmed' &&
+          (r.drive_state === 'UNKNOWN' || r.last_fault?.cmd === 'S' || !r.last_actuation?.ok)) ||
+        ((state.estopState === 'ack_hardware' || state.estopState === 'simulator_only') &&
+          command?.cmd === 'S' &&
+          command?.ok));
+    set(
+      'commandState',
+      keepEstopSummary
+        ? estopSummary
+        : command
+          ? [command.cmd, command.status, command.reply].filter(Boolean).join(' · ')
+          : '—'
+    );
     set('sortingState',(f.carried_type || '—')+' / '+(f.target_zone_id ?? '—'));
     set('observedMarker',[(f.detected_ids || []).join(', ') || '—', f.last_drop ? f.last_drop.reply+' #'+f.last_drop.marker_id : '—'].join(' / '));
     const backendWorker = (data.worker_url || '').replace(/\/+$/, '');
@@ -517,9 +713,7 @@
   }
 
   function connectBackendAiWebSocket() {
-    const isLocalHost =
-      window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-    if (!isLocalHost && state.aiWsUrl.includes('127.0.0.1')) {
+    if (!isLocalCockpit()) {
       return;
     }
 
@@ -541,8 +735,12 @@
       };
       aiWs.onclose = () => {
         state.espConnected = false;
+        state.cameraFresh = false;
         renderTelemetry(null);
         setAiOnlineBadge(false);
+        if (!state.estopState && state.videoSource !== 'mock') {
+          updateDriveBadge('UNKNOWN');
+        }
         clearTimeout(aiReconnectTimer);
         aiReconnectTimer = setTimeout(connectBackendAiWebSocket, 4000);
       };
@@ -556,32 +754,229 @@
     }
   }
 
-  async function sendRobotCommand(rawCmd) {
-    const cmd = String(rawCmd || '').trim();
-    if (!cmd) return;
+  function classifyEmergencyStopResponse(res, data) {
+    if (!res || !res.ok) {
+      return {
+        kind: 'unconfirmed',
+        detail: res ? `HTTP ${res.status}` : '',
+        reasonKey: res ? '' : 'estopReasonNetwork',
+        mode: state.robotMode || 'UNKNOWN'
+      };
+    }
+    if (!data || typeof data !== 'object') {
+      return {
+        kind: 'unconfirmed',
+        reasonKey: 'estopReasonInvalidReply',
+        mode: state.robotMode || 'UNKNOWN'
+      };
+    }
+    const entry = data.entry && typeof data.entry === 'object' ? data.entry : null;
+    const robotObj = data.robot && typeof data.robot === 'object' ? data.robot : null;
+    const reply = String(entry?.reply ?? data.robot_reply ?? '').trim();
+    const rawMode = entry?.mode || data.mode || robotObj?.mode || '';
+    const normalizedMode =
+      rawMode === 'ESP32_HTTP' || rawMode === 'SIMULATOR' ? rawMode : null;
+    const entryOk =
+      !entry ||
+      (String(entry.cmd || '').toUpperCase() === 'S' &&
+        entry.ok === true &&
+        entry.status === 'completed');
+    const driveConsistent =
+      !robotObj || !robotObj.drive_state || robotObj.drive_state === 'S';
 
-    if (state.videoSource !== 'mock' || (cmd === 'S' && state.robotMode === 'ESP32_HTTP')) {
-      if (!state.aiOnline) return appendUartLog(cmd, 'Backend offline');
-      clearTimeout(sliderTimer);
-      appendUartLog(cmd, 'pending');
-      try {
-        const res = await fetch(state.aiBase + (cmd === 'S' ? '/api/emergency-stop' : '/api/cmd'), {
-          method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd})
-        });
-        const data = await res.json();
-        appendUartLog(cmd, data.entry?.reply || data.robot_reply || 'failed');
-        if (data.ok && data.robot) updateFsmUi(null,null,data.robot,null,[]);
-      } catch { appendUartLog(cmd,'failed'); }
+    if (data.ok !== true || reply !== 'OK:STOP' || !entryOk || !driveConsistent) {
+      return {
+        kind: 'unconfirmed',
+        reasonKey: reply ? '' : 'estopReasonInvalidReply',
+        detail:
+          reply ||
+          (robotObj?.drive_state && robotObj.drive_state !== 'S'
+            ? `drive=${robotObj.drive_state}`
+            : ''),
+        reply,
+        mode: normalizedMode || state.robotMode || 'UNKNOWN'
+      };
+    }
+    if (normalizedMode === 'ESP32_HTTP') {
+      return { kind: 'ack_hardware', mode: 'ESP32_HTTP', reply };
+    }
+    if (normalizedMode === 'SIMULATOR') {
+      return { kind: 'simulator_only', mode: 'SIMULATOR', reply };
+    }
+    return {
+      kind: 'unconfirmed',
+      reasonKey: 'estopReasonUnknownSource',
+      detail: reply,
+      reply,
+      mode: 'UNKNOWN'
+    };
+  }
+
+  async function triggerEmergencyStop() {
+    cancelPendingUiCommands();
+    state.driveCmd = 'S';
+
+    if (!isLocalCockpit()) {
+      if (state.videoSource === 'mock') {
+        setEstopState('simulator_only', { mockOnly: true, reply: 'MOCK', mode: 'SIMULATOR' });
+        appendUartLog('S', 'SIMULATOR', 'SIMULATOR');
+      } else {
+        setEstopState('unconfirmed', { publicBlocked: true, mode: 'UNKNOWN' });
+        appendUartLog('S', i18n().t('estopPublicBlocked'), 'BLOCKED');
+      }
       return;
     }
-    if (['F', 'B', 'L', 'R', 'S'].includes(cmd)) {
+
+    const attemptId = ++estopAttemptId;
+    estopInFlight = true;
+    const initialMode = state.robotMode || 'UNKNOWN';
+    setEstopState('sending', { attemptId, mode: initialMode });
+    appendUartLog('S', 'pending', initialMode);
+
+    const ctrl = new AbortController();
+    const timeoutMs = Math.max(100, Number(cfg.ESTOP_TIMEOUT_MS) || 3000);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, timeoutMs);
+
+    try {
+      const res = await fetch(`${state.aiBase}/api/emergency-stop`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cmd: 'S' }),
+        cache: 'no-store',
+        signal: ctrl.signal
+      });
+      clearTimeout(timer);
+      let data = null;
+      let parseFailed = false;
+      try {
+        data = await res.json();
+      } catch {
+        parseFailed = true;
+      }
+      if (attemptId !== estopAttemptId) return;
+      estopInFlight = false;
+
+      const outcome =
+        parseFailed && res.ok
+          ? {
+              kind: 'unconfirmed',
+              reasonKey: 'estopReasonInvalidReply',
+              mode: state.robotMode || 'UNKNOWN'
+            }
+          : classifyEmergencyStopResponse(res, data);
+
+      if (outcome.mode === 'ESP32_HTTP' || outcome.mode === 'SIMULATOR') {
+        state.robotMode = outcome.mode;
+      }
+      if (data && typeof data === 'object') {
+        if (data.running === false) {
+          state.autoHuntRunning = false;
+          if (els.toggleAutoHuntBtn) {
+            els.toggleAutoHuntBtn.setAttribute('data-i18n', 'btnAutoHuntOn');
+            els.toggleAutoHuntBtn.textContent = i18n().t('btnAutoHuntOn');
+            els.toggleAutoHuntBtn.className = 'btn btn-primary';
+          }
+        }
+        if (data.robot && typeof data.robot === 'object') {
+          state.espConnected = data.robot.connected === true;
+          if (data.robot.mode) state.robotMode = data.robot.mode;
+          if (data.robot.last_ts) {
+            state.lastBackendUartTs = Math.max(state.lastBackendUartTs, data.robot.last_ts);
+          }
+        }
+      }
+
+      setEstopState(outcome.kind, outcome);
+      if (outcome.kind === 'ack_hardware') {
+        appendUartLog('S', `${outcome.reply} (ACK)`, 'ESP32_HTTP');
+      } else if (outcome.kind === 'simulator_only') {
+        appendUartLog('S', `${outcome.reply} (SIMULATOR)`, 'SIMULATOR');
+      } else {
+        const detail = formatEstopDetail(outcome);
+        appendUartLog('S', `UNCONFIRMED${detail ? ': ' + detail : ''}`, outcome.mode || 'UNKNOWN');
+      }
+    } catch {
+      clearTimeout(timer);
+      if (attemptId !== estopAttemptId) return;
+      estopInFlight = false;
+      const outcome = {
+        kind: 'unconfirmed',
+        reasonKey: timedOut ? 'estopReasonTimeout' : 'estopReasonNetwork',
+        mode: state.robotMode || 'UNKNOWN'
+      };
+      setEstopState('unconfirmed', outcome);
+      appendUartLog('S', `UNCONFIRMED: ${formatEstopDetail(outcome)}`, outcome.mode || 'UNKNOWN');
+    }
+  }
+
+  async function sendRobotCommand(rawCmd) {
+    const cmd = String(rawCmd || '').trim().toUpperCase();
+    if (!cmd) return;
+
+    if (cmd === 'S') {
+      return triggerEmergencyStop();
+    }
+
+    if (state.videoSource !== 'mock') {
+      if (!isLocalCockpit()) {
+        setToast(i18n().t('estopPublicBlocked'), true);
+        return appendUartLog(cmd, i18n().t('estopPublicBlocked'), 'BLOCKED');
+      }
+      if (!state.aiOnline) return appendUartLog(cmd, 'Backend offline', state.robotMode || 'UNKNOWN');
+      if (sliderTimer !== null) {
+        clearTimeout(sliderTimer);
+        sliderTimer = null;
+      }
+      const reqEpoch = commandEpoch;
+      const ctrl = new AbortController();
+      activeMotionCtrls.add(ctrl);
+      appendUartLog(cmd, 'pending', state.robotMode || 'UNKNOWN');
+      try {
+        const res = await fetch(`${state.aiBase}/api/cmd`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cmd }),
+          signal: ctrl.signal
+        });
+        const data = await res.json().catch(() => ({}));
+        if (reqEpoch !== commandEpoch) return;
+        if (!res.ok) {
+          appendUartLog(cmd, data.detail || `HTTP ${res.status}`, state.robotMode || 'UNKNOWN');
+          return;
+        }
+        appendUartLog(
+          cmd,
+          data.entry?.reply || data.robot_reply || 'failed',
+          data.entry?.mode || data.robot?.mode || state.robotMode || 'UNKNOWN'
+        );
+        if (data.ok && data.robot) {
+          if (state.estopState && state.estopState !== 'unconfirmed') clearEstopState();
+          updateFsmUi(null, null, data.robot, null, []);
+        }
+      } catch {
+        if (reqEpoch !== commandEpoch) return;
+        appendUartLog(cmd, 'failed', state.robotMode || 'UNKNOWN');
+      } finally {
+        activeMotionCtrls.delete(ctrl);
+      }
+      return;
+    }
+
+    if (['F', 'B', 'L', 'R'].includes(cmd)) {
       state.driveCmd = cmd;
+      if (state.estopState === 'simulator_only') clearEstopState();
       updateDriveBadge(cmd);
     } else if (cmd === 'G') {
       state.clawClosed = true;
+      if (state.estopState === 'simulator_only') clearEstopState();
       updateDriveBadge('G');
     } else if (cmd === 'D') {
       state.clawClosed = false;
+      if (state.estopState === 'simulator_only') clearEstopState();
       updateDriveBadge('D');
     } else if (cmd === 'C0') {
       setCamAngleUI(20, false);
@@ -597,7 +992,7 @@
       els.hudSonarVal.textContent = `${state.sonarCm} cm`;
     }
 
-    appendUartLog(cmd,'SIMULATOR');
+    appendUartLog(cmd, 'SIMULATOR', 'SIMULATOR');
   }
 
   function setCamAngleUI(deg, emitCommand = true) {
@@ -613,8 +1008,11 @@
     });
 
     if (emitCommand) {
-      clearTimeout(sliderTimer);
+      if (sliderTimer !== null) clearTimeout(sliderTimer);
+      const scheduledEpoch = commandEpoch;
       sliderTimer = setTimeout(() => {
+        sliderTimer = null;
+        if (scheduledEpoch !== commandEpoch) return;
         sendRobotCommand(`P${clamped}`);
       }, 90);
     }
@@ -622,13 +1020,22 @@
 
   // Chuyển đổi 4 nguồn hình: Mock Canvas / Webcam / ESP32-CAM / Backend AI (:8000)
   async function switchVideoSource(source) {
+    if ((source === 'esp32' || source === 'backend_ai') && !isLocalCockpit()) {
+      setToast(i18n().t('cameraPublicBlocked'), true);
+      return;
+    }
+
     if (source !== 'webcam' && state.webcamStream) {
       state.webcamStream.getTracks().forEach((tr) => tr.stop());
       state.webcamStream = null;
     }
 
-    if (source !== 'backend_ai' && els.aiStreamImg) {
-      els.aiStreamImg.removeAttribute('src');
+    if (source !== 'esp32') {
+      clearStreamImg(els.espStreamImg);
+    }
+
+    if (source !== 'backend_ai') {
+      clearStreamImg(els.aiStreamImg);
     }
 
     if (source === 'webcam') {
@@ -646,10 +1053,16 @@
         state.videoSource = 'mock';
       }
     } else if (source === 'esp32') {
-      if (!state.espConnected) { setToast('ESP32 offline',true); return; }
-      els.espStreamImg.src = `http://${state.espIp}:81/stream`;
+      if (!state.espConnected || !state.cameraFresh) {
+        clearStreamImg(els.espStreamImg);
+        setToast(i18n().t('cameraOfflineWarn'), true);
+        return;
+      }
+      clearStreamImg(els.espStreamImg);
+      els.espStreamImg.src = `${state.aiBase}/api/camera/raw?t=${Date.now()}`;
       state.videoSource = 'esp32';
     } else if (source === 'backend_ai') {
+      clearStreamImg(els.aiStreamImg);
       els.aiStreamImg.src = `${state.aiBase}/video_feed?t=${Date.now()}`;
       state.videoSource = 'backend_ai';
       connectBackendAiWebSocket();
@@ -818,10 +1231,19 @@
   }
 
   async function toggleAutoHunt() {
+    if (!isLocalCockpit()) {
+      setToast(i18n().t('estopPublicBlocked'), true);
+      return;
+    }
     els.toggleAutoHuntBtn.disabled = true;
+    const reqEpoch = commandEpoch;
+    const ctrl = new AbortController();
+    activeMotionCtrls.add(ctrl);
     try {
       const nextEnable = !state.autoHuntRunning;
-    if (nextEnable && state.robotMode==="ESP32_HTTP" && !["backend_ai","esp32"].includes(state.videoSource)) return setToast(i18n().t("needRoverView"),true);
+      if (nextEnable && state.robotMode === 'ESP32_HTTP' && !['backend_ai', 'esp32'].includes(state.videoSource)) {
+        return setToast(i18n().t('needRoverView'), true);
+      }
       const engine = els.aiEngineSelect.value;
       const prompt = (els.aiPromptInput.value || '').trim();
       const res = await fetch(`${state.aiBase}/api/auto-hunt`, {
@@ -832,10 +1254,13 @@
           engine,
           prompt: prompt || undefined,
           session_id: state.sessionId || undefined
-        })
+        }),
+        signal: ctrl.signal
       });
       const data = await res.json();
+      if (reqEpoch !== commandEpoch) return;
       if (!res.ok || !data.ok) throw new Error(data.detail || 'Auto-hunt error');
+      if (nextEnable && state.estopState && state.estopState !== 'unconfirmed') clearEstopState();
       if (nextEnable && state.videoSource === 'mock') {
         switchVideoSource('backend_ai');
       }
@@ -846,8 +1271,10 @@
         setToast(nextEnable ? 'Đã bật Tự hành 5 pha!' : 'Đã dừng Tự hành 5 pha.');
       }
     } catch {
+      if (reqEpoch !== commandEpoch) return;
       setToast('Không kết nối được Backend AI (:8000) — hãy bật start_ai.bat!', true);
     } finally {
+      activeMotionCtrls.delete(ctrl);
       els.toggleAutoHuntBtn.disabled = false;
     }
   }
@@ -1104,15 +1531,40 @@
     });
 
     els.connectEspBtn.addEventListener('click', async () => {
+      if (!isLocalCockpit()) {
+        setToast(i18n().t('estopPublicBlocked'), true);
+        return;
+      }
+      const reqEpoch = commandEpoch;
+      const ctrl = new AbortController();
+      activeMotionCtrls.add(ctrl);
       try {
-        const res=await fetch(state.aiBase + '/api/robot/connect',{method:'POST',
-          headers:{'Content-Type':'application/json'},body:JSON.stringify({esp32_ip:els.espIpInput.value || null})});
-        const data=await res.json();
-        if (!data.ok) throw Error(data.detail || 'Connection failed');
-        state.espIp=data.robot.esp32_ip;
-        state.espConnected=data.robot.connected;
-        if (state.espConnected) switchVideoSource('esp32');
-      } catch (err) { setToast(err.message,true); }
+        const res = await fetch(state.aiBase + '/api/robot/connect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ esp32_ip: els.espIpInput.value || null }),
+          signal: ctrl.signal
+        });
+        const data = await res.json();
+        if (reqEpoch !== commandEpoch) return;
+        if (!res.ok || !data.ok) throw Error(data.detail || 'Connection failed');
+        state.espIp = data.robot.esp32_ip;
+        state.espConnected = data.robot.connected === true;
+        if (data.robot.mode) state.robotMode = data.robot.mode;
+        if (state.espConnected) {
+          state.cameraFresh = true;
+          clearEstopState();
+          switchVideoSource('esp32');
+        }
+      } catch (err) {
+        if (reqEpoch !== commandEpoch) return;
+        state.espConnected = false;
+        state.cameraFresh = false;
+        if (state.videoSource === 'esp32') clearStreamImg(els.espStreamImg);
+        setToast(err.message, true);
+      } finally {
+        activeMotionCtrls.delete(ctrl);
+      }
     });
 
     document.querySelectorAll('.key-btn[data-cmd]').forEach((btn) => {
@@ -1162,13 +1614,18 @@
     }
 
     window.addEventListener('keydown', (e) => {
-      const tag = (e.target && e.target.tagName) || '';
-      const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-      if (isTyping) {
+      if (isTextEntryTarget(e.target)) {
         if (e.key === 'Escape') e.target.blur();
         return;
       }
-      if (e.repeat && e.code !== 'Space') return;
+      if (e.code === 'Space' && e.repeat) {
+        e.preventDefault();
+        const nowMs = Date.now();
+        if (estopInFlight || nowMs - lastSpaceRepeatTs < 250) return;
+        lastSpaceRepeatTs = nowMs;
+      } else if (e.repeat) {
+        return;
+      }
 
       const codeMap = {
         KeyW: 'F',
@@ -1217,12 +1674,32 @@
 
     window.addEventListener('ecorover:langchange', () => {
       renderSessionBadge();
-      updateDriveBadge(state.driveCmd);
+      renderEstopStatus();
+      updateDriveBadge(state.lastDriveBadgeCmd || state.driveCmd);
+      const summary = getEstopCommandSummary();
+      const cmdEl = document.getElementById('commandState');
+      if (
+        summary &&
+        cmdEl &&
+        (state.estopState === 'sending' || state.estopState === 'unconfirmed' || !state.aiOnline)
+      ) {
+        cmdEl.textContent = summary;
+      }
       updateGoogleAuthBanner();
       setAiOnlineBadge(state.aiOnline);
     });
 
     window.addEventListener('ecorover:authchange', updateGoogleAuthBanner);
+    window.addEventListener('pagehide', releaseActiveMedia);
+    window.addEventListener('beforeunload', releaseActiveMedia);
+    if (els.espStreamImg) {
+      els.espStreamImg.addEventListener('error', () => {
+        if (state.videoSource === 'esp32' && els.espStreamImg.getAttribute('src')) {
+          clearStreamImg(els.espStreamImg);
+          setToast(i18n().t('cameraOfflineWarn'), true);
+        }
+      });
+    }
   }
 
   document.addEventListener('DOMContentLoaded', () => {

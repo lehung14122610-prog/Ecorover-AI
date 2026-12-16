@@ -1613,6 +1613,61 @@ body.page-cockpit {
   color: #fca5a5;
 }
 
+.drive-state-badge.pending {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(251, 191, 36, 0.55);
+  color: #fde68a;
+}
+
+.drive-state-badge.sim-stopped {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #bae6fd;
+}
+
+.drive-state-badge.unknown,
+.drive-state-badge.unconfirmed {
+  background: rgba(220, 38, 38, 0.28);
+  border-color: rgba(248, 113, 113, 0.85);
+  color: #fee2e2;
+}
+
+.estop-status-banner {
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.4;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(15, 23, 42, 0.85);
+  color: #e2e8f0;
+  overflow-wrap: anywhere;
+}
+
+.estop-status-banner.sending {
+  border-color: rgba(251, 191, 36, 0.65);
+  background: rgba(120, 53, 15, 0.35);
+  color: #fde68a;
+}
+
+.estop-status-banner.ack-hardware {
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(6, 78, 59, 0.35);
+  color: #a7f3d0;
+}
+
+.estop-status-banner.simulator-only {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(12, 74, 110, 0.35);
+  color: #bae6fd;
+}
+
+.estop-status-banner.unconfirmed {
+  border-color: rgba(248, 113, 113, 0.9);
+  background: rgba(153, 27, 27, 0.48);
+  color: #fee2e2;
+}
+
 .dpad-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);

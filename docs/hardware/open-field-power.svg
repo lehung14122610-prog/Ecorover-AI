@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 920" width="1320" height="920" role="img" aria-labelledby="title description">
+  <title id="title">EcoRover AI — Sơ đồ mạch nguồn</title>
+  <desc id="description">Hai LM2596, hai hộp pin, các đường 5 V riêng, GND chung và nhánh L298N cần xác minh.</desc>
+  <rect x="0" y="0" width="1320" height="920" rx="0" fill="#f2f6fa" stroke="#f2f6fa" stroke-width="1.5"/>
+  <rect x="54" y="28" width="1212" height="104" rx="14" fill="#15283b" stroke="#15283b" stroke-width="1.5"/>
+  <text x="76" y="54" text-anchor="start" fill="#b8d9f2" font-family="DejaVu Sans, Arial, sans-serif" font-size="14" font-weight="700">ECOROVER AI   /   MẠCH NGUỒN</text>
+  <text x="76" y="86" text-anchor="start" fill="#ffffff" font-family="DejaVu Sans, Arial, sans-serif" font-size="31" font-weight="700">Hai hộp pin và hai LM2596</text>
+  <text x="77" y="112" text-anchor="start" fill="#e3edf5" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Đo trên bàn ngày 15.12.2026 • Nét đứt đánh dấu nhánh tải cần xác minh trước khi cấp điện</text>
+  <rect x="54" y="186" width="244" height="128" rx="12" fill="#e8f2fa" stroke="#c8d6e2" stroke-width="1.5"/>
+  <text x="72" y="215" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="700">Hộp pin A</text>
+  <text x="72" y="240" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Nguồn nhánh điều khiển</text>
+  <text x="72" y="269" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Cực + → đầu vào bảo vệ</text>
+  <text x="72" y="294" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Cực − → GND chung</text>
+  <rect x="328" y="190" width="191" height="75" rx="12" fill="#ffffff" stroke="#c8d6e2" stroke-width="1.5"/>
+  <text x="346" y="219" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="700">Bảo vệ nguồn</text>
+  <text x="346" y="244" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Cầu chì + công tắc</text>
+  <rect x="569" y="162" width="261" height="131" rx="12" fill="#ffffff" stroke="#c8d6e2" stroke-width="1.5"/>
+  <text x="587" y="189" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="700">LM2596 cũ</text>
+  <text x="587" y="219" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">IN+ / IN− · IN đo 8,0 V</text>
+  <text x="587" y="253" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">OUT+ / OUT− · OUT đo 4,9 V</text>
+  <rect x="569" y="395" width="261" height="108" rx="12" fill="#ffffff" stroke="#c8d6e2" stroke-width="1.5"/>
+  <text x="587" y="424" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="700">LM2596 mới</text>
+  <text x="587" y="453" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">IN+ / IN− · chung đầu vào*</text>
+  <text x="587" y="480" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">OUT+ / OUT− · OUT đo 5,0 V</text>
+  <rect x="942" y="160" width="324" height="131" rx="12" fill="#e8f6f2" stroke="#c8d6e2" stroke-width="1.5"/>
+  <text x="962" y="189" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="700">+5V_NANO</text>
+  <text x="962" y="216" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Nano (chân 5V), HC-SR04, 2 encoder</text>
+  <text x="962" y="240" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">GND các cụm → GND chung</text>
+  <text x="962" y="264" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">VCC cảm biến theo đúng biến thể</text>
+  <rect x="942" y="306" width="324" height="88" rx="12" fill="#fff3dc" stroke="#c8d6e2" stroke-width="1.5"/>
+  <text x="962" y="334" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="700">Nguồn SG90 + MG90S</text>
+  <text x="962" y="359" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Kiểm tra dòng và sụt áp của buck cũ</text>
+  <text x="962" y="380" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Thiếu dòng: dùng nguồn 5 V riêng</text>
+  <rect x="942" y="408" width="324" height="98" rx="12" fill="#e8f6f2" stroke="#c8d6e2" stroke-width="1.5"/>
+  <text x="962" y="438" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="700">+5V_CAM</text>
+  <text x="962" y="466" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">ESP32-CAM → chân 5V</text>
+  <text x="962" y="490" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">ESP32-CAM GND → GND chung</text>
+  <path d="M298 231H328" fill="none" stroke="#a32638" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M519 231H569" fill="none" stroke="#a32638" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M544 231V458H569" fill="none" stroke="#a32638" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="544" cy="231" r="4.4" fill="#a32638"/>
+  <path d="M830 246H942" fill="none" stroke="#a32638" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M882 246V348H942" fill="none" stroke="#93601b" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="8 7"/>
+  <circle cx="882" cy="246" r="4.4" fill="#a32638"/>
+  <path d="M830 475H942" fill="none" stroke="#a32638" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="54" y="525" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">* Hai LM2596 cùng đầu vào theo cách đấu thử đã ghi. Mỗi đầu ra dương đi thành một đường riêng.</text>
+  <rect x="54" y="559" width="244" height="106" rx="12" fill="#fff3dc" stroke="#c8d6e2" stroke-width="1.5"/>
+  <text x="72" y="588" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="700">Hộp pin B</text>
+  <text x="72" y="616" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Dự kiến cho tải động cơ</text>
+  <text x="72" y="642" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Cực − → GND chung</text>
+  <rect x="328" y="559" width="235" height="106" rx="12" fill="#fff3dc" stroke="#c8d6e2" stroke-width="1.5"/>
+  <text x="346" y="588" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="700">Ngắt tải motor</text>
+  <text x="346" y="616" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Cầu chì + công tắc DC</text>
+  <text x="346" y="642" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Định mức theo dòng thực</text>
+  <rect x="611" y="559" width="226" height="106" rx="12" fill="#fff3dc" stroke="#c8d6e2" stroke-width="1.5"/>
+  <text x="629" y="588" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="700">L298N / VM</text>
+  <text x="629" y="616" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">VS / VM · nguồn motor</text>
+  <text x="629" y="642" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Logic 5 V · xem tài liệu</text>
+  <rect x="885" y="559" width="381" height="106" rx="12" fill="#fff3dc" stroke="#c8d6e2" stroke-width="1.5"/>
+  <text x="903" y="588" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="700">L298N / ngõ ra</text>
+  <text x="903" y="616" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">OUT1–OUT2 → hai motor trái</text>
+  <text x="903" y="642" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">OUT3–OUT4 → hai motor phải</text>
+  <path d="M298 613H328M563 613H611M837 613H885" fill="none" stroke="#93601b" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="8 7"/>
+  <rect x="54" y="690" width="1212" height="96" rx="12" fill="#ffffff" stroke="#c8d6e2" stroke-width="1.5"/>
+  <text x="75" y="720" text-anchor="start" fill="#15283b" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="700">GND chung</text>
+  <text x="75" y="748" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Pin A− • Pin B− • LM2596 IN−/OUT− • Nano • ESP32-CAM • cảm biến • servo • L298N</text>
+  <text x="75" y="771" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">Cho dây hồi của motor và servo đi riêng đến điểm GND chung. Dòng tải đi qua đầu nối nguồn đủ dòng.</text>
+  <rect x="54" y="801" width="1212" height="46" rx="12" fill="#fff3dc" stroke="#fff3dc" stroke-width="1.5"/>
+  <text x="74" y="830" text-anchor="start" fill="#93601b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="700">L298N từng có VM ≈ 4,1 V khi thử hồi áp với tải 1 kΩ. Giữ driver tách nguồn đến khi xác minh lại jumper và bo.</text>
+  <path d="M54 872H1266" fill="none" stroke="#c8d6e2" stroke-width="1" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="54" y="897" text-anchor="start" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">EcoRover AI  /  OPEN_FIELD  /  15.12.2026</text>
+  <text x="1266" y="897" text-anchor="end" fill="#40586b" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400">MẠCH NGUỒN  /  1/2</text>
+</svg>

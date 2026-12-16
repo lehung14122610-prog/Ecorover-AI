@@ -424,6 +424,31 @@ class AutonomousFSM:
                 user_prompt=self.user_prompt,
                 wait_for_rate_limit=False,
             )
+            if er2_det.get("throttled"):
+                return
+            if not er2_det.get("ok"):
+                self.active_engine = "OFFLINE_YOLO"
+                self.hybrid_fallback_reason = (
+                    er2_det.get("limit_reason")
+                    or er2_det.get("reason")
+                    or self.gemini.last_failure
+                    or "WORKER_UNAVAILABLE"
+                )
+                cd = float(er2_det.get("cooldown_remaining_sec") or self.gemini.get_er2_cooldown_remaining() or 0.0)
+                if self.gemini.is_mission_exhausted():
+                    self.last_action_note = "Đạt trần 200 lượt/mission -> Chạy 100% OpenVINO"
+                    self.record_ai_event("ER2", "⚠ Đạt trần 200 lượt/mission -> Chạy 100% OpenVINO", "err")
+                elif self.gemini.is_rpd_exhausted():
+                    self.last_action_note = f"Hết hạn mức ngày (RPD) project -> Chạy 100% OpenVINO (chờ {cd:.0f}s)"
+                    self.record_ai_event("ER2", f"⚠ Đạt giới hạn RPD project -> Chạy 100% OpenVINO (Retry-After {cd:.0f}s)", "err")
+                elif er2_det.get("rate_limited"):
+                    self.last_action_note = f"ER-2 dính 429 (Retry-After {cd:.0f}s) -> Tạm chạy OpenVINO, tự phục hồi HYBRID"
+                    self.record_ai_event("ER2", f"⚠ 429 Quota (Retry-After {cd:.0f}s) -> Tạm OFFLINE_YOLO, tự phục hồi HYBRID", "err")
+                else:
+                    self.last_action_note = f"ER-2 tạm gián đoạn ({self.hybrid_fallback_reason}) -> Tạm chạy OpenVINO ({cd:.0f}s)"
+                    self.record_ai_event("ER2", f"✗ Lỗi gọi ER-2: {er2_det.get('reason', 'Unknown')} (hồi chiêu {cd:.0f}s)", "err")
+                await self._notify_state_change()
+                return
             current = self.yolo_detection or {}
             if (time.monotonic()-started > 3 or generation != self.robot.generation or
                     (self.robot.mode=="ESP32_HTTP" and not self.robot.camera_ready())):
@@ -435,8 +460,6 @@ class AutonomousFSM:
             if er2_det.get("found") and current.get("found") and (
                     er2_det.get("target_type") != current.get("target_type") or
                     box_iou_1000(er2_det["box_2d"],current["box_2d"]) < .2):
-                return
-            if er2_det.get("throttled"):
                 return
             if self.should_skip_periodic_er2():
                 self.record_ai_event(
@@ -539,27 +562,6 @@ class AutonomousFSM:
                         f"⚠ Đạt hạn mức ({self.hybrid_fallback_reason}) -> Tạm chuyển OFFLINE_YOLO",
                         "warn",
                     )
-            else:
-                self.active_engine = "OFFLINE_YOLO"
-                self.hybrid_fallback_reason = (
-                    er2_det.get("limit_reason")
-                    or er2_det.get("reason")
-                    or self.gemini.last_failure
-                    or "WORKER_UNAVAILABLE"
-                )
-                cd = float(er2_det.get("cooldown_remaining_sec") or self.gemini.get_er2_cooldown_remaining() or 0.0)
-                if self.gemini.is_mission_exhausted():
-                    self.last_action_note = "Đạt trần 200 lượt/mission -> Chạy 100% OpenVINO"
-                    self.record_ai_event("ER2", "⚠ Đạt trần 200 lượt/mission -> Chạy 100% OpenVINO", "err")
-                elif self.gemini.is_rpd_exhausted():
-                    self.last_action_note = f"Hết hạn mức ngày (RPD) project -> Chạy 100% OpenVINO (chờ {cd:.0f}s)"
-                    self.record_ai_event("ER2", f"⚠ Đạt giới hạn RPD project -> Chạy 100% OpenVINO (Retry-After {cd:.0f}s)", "err")
-                elif er2_det.get("rate_limited"):
-                    self.last_action_note = f"ER-2 dính 429 (Retry-After {cd:.0f}s) -> Tạm chạy OpenVINO, tự phục hồi HYBRID"
-                    self.record_ai_event("ER2", f"⚠ 429 Quota (Retry-After {cd:.0f}s) -> Tạm OFFLINE_YOLO, tự phục hồi HYBRID", "err")
-                else:
-                    self.last_action_note = f"ER-2 tạm gián đoạn ({self.hybrid_fallback_reason}) -> Tạm chạy OpenVINO ({cd:.0f}s)"
-                    self.record_ai_event("ER2", f"✗ Lỗi gọi ER-2: {er2_det.get('reason', 'Unknown')} (hồi chiêu {cd:.0f}s)", "err")
             await self._notify_state_change()
         except asyncio.CancelledError:
             pass
@@ -1095,13 +1097,25 @@ class AutonomousFSM:
                 pass
         self._task = None
         self.phase = FSMPhase.EMERGENCY_STOP
-        self.last_action_note = "PHANH KHẨN CẤP (EMERGENCY STOP) — Đã gửi S!"
+        if stop_entry["ok"] and self.robot.mode == "ESP32_HTTP":
+            self.last_action_note = (
+                "PHANH KHẨN CẤP — Đã nhận ACK OK:STOP (phần mềm không đo bánh xe)"
+            )
+        elif stop_entry["ok"] and self.robot.mode == "SIMULATOR":
+            self.last_action_note = "PHANH KHẨN CẤP — Chỉ dừng mô phỏng (SIMULATOR)"
+        else:
+            self.last_action_note = (
+                f"PHANH KHẨN CẤP — CHƯA XÁC NHẬN ({stop_entry['reply']}); dùng dừng vật lý!"
+            )
         await self._notify_state_change()
         return {
             "ok": stop_entry["ok"],
             "phase": self.phase.value,
             "running": self.running,
+            "mode": self.robot.mode,
             "robot_reply": stop_entry["reply"],
+            "entry": stop_entry,
+            "robot": self.robot.get_state(),
             "timestamp": time.time(),
         }
 
